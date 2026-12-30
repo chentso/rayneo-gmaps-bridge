@@ -154,6 +154,11 @@ class NavWebSocketServer(
                 }
 
                 "/state" -> {
+                    val queryToken = parseQueryParam(query, "token")
+                    if (authToken.isNotEmpty() && queryToken != authToken) {
+                        writeHttpResponse(output, 401, "Unauthorized", """{"error":"unauthorized"}""")
+                        return
+                    }
                     writeHttpResponse(output, 200, "OK", latestEvent.toJson())
                 }
 

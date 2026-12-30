@@ -97,7 +97,7 @@ class MapsNotificationListenerService : NotificationListenerService() {
         BridgeStateHolder.onRawNotificationCaptured(raw)
 
         val parsed = GoogleMapsNotificationParser.parse(raw)
-        if (BridgePreferences(this).load().logNotifications) {
+        if (BridgePreferences(this).isLogNotificationsEnabled()) {
             NavNotificationLogger.log(this, raw, parsed)
         }
         if (parsed != null) {

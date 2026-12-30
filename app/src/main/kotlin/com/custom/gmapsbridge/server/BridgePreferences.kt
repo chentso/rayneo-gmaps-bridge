@@ -62,6 +62,9 @@ class BridgePreferences(context: Context) {
         return load()
     }
 
+    fun isLogNotificationsEnabled(): Boolean =
+        prefs.getBoolean(KEY_LOG_NOTIFICATIONS, false)
+
     fun saveLogNotifications(enabled: Boolean): BridgeSettings {
         prefs.edit().putBoolean(KEY_LOG_NOTIFICATIONS, enabled).apply()
         return load()
