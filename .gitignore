@@ -1,0 +1,17 @@
+# Keystores & secrets (NEVER commit)
+*.jks
+*.keystore
+*.pem
+local.properties
+.env
+
+# Gradle & Android Studio build outputs
+.gradle/
+build/
+app/build/
+captures/
+.cxx/
+*.iml
+.idea/
+.DS_Store
+Thumbs.db

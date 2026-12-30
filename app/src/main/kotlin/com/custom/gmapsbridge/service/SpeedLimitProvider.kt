@@ -1,0 +1,332 @@
+package com.custom.gmapsbridge.service
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.os.Looper
+import android.telephony.TelephonyManager
+import androidx.core.content.ContextCompat
+import com.custom.gmapsbridge.server.SpeedUnitMode
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import java.util.Locale
+import java.util.concurrent.Executors
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+/**
+ * Pure parser for OpenStreetMap Overpass `maxspeed` responses and US region bounding checks.
+ */
+object OsmMaxSpeedParser {
+    private val MAXSPEED_JSON_REGEX = Regex(""""maxspeed"\s*:\s*"([^"]+)"""")
+    private val NUMBER_REGEX = Regex("""(\d+(?:\.\d+)?)""")
+
+    fun parseOverpassJsonToMph(json: String): Int? = parseOverpassJson(json, useMetric = false)
+
+    fun parseOverpassJson(json: String, useMetric: Boolean): Int? {
+        val matches = MAXSPEED_JSON_REGEX.findAll(json)
+            .mapNotNull { parseTag(it.groupValues[1], useMetric) }
+            .toList()
+        if (matches.isEmpty()) return null
+        return matches.maxOrNull()
+    }
+
+    fun parseTagToMph(rawTag: String?): Int? = parseTag(rawTag, useMetric = false)
+
+    fun parseTag(rawTag: String?, useMetric: Boolean): Int? {
+        val s = rawTag?.trim()?.lowercase() ?: return null
+        if (s.isEmpty() || s == "none" || s == "signals" || s == "variable" || s == "walk") {
+            return null
+        }
+        val num = NUMBER_REGEX.find(s)?.groupValues?.get(1)?.toDoubleOrNull() ?: return null
+        if (num <= 0.0 || num > 250.0) return null
+
+        val isTagMph = s.contains("mph")
+        return if (useMetric) {
+            if (isTagMph) {
+                (((num * 1.609344) / 5.0).roundToInt() * 5).coerceAtLeast(5)
+            } else {
+                num.roundToInt()
+            }
+        } else {
+            if (isTagMph) {
+                num.roundToInt()
+            } else {
+                (((num * 0.621371) / 5.0).roundToInt() * 5).coerceAtLeast(5)
+            }
+        }
+    }
+
+    /**
+     * Returns true when coordinates fall within US bounding boxes (Contiguous US, Alaska, Hawaii, PR/USVI).
+     */
+    fun isLikelyUsCoordinates(lat: Double, lon: Double): Boolean {
+        val contiguousUs = lat in 24.4..49.0 && lon in -125.0..-66.9
+        val alaska = lat in 51.2..71.5 && lon in -179.9..-129.9
+        val hawaii = lat in 18.9..22.3 && lon in -160.3..-154.8
+        val puertoRico = lat in 17.6..18.6 && lon in -67.3..-64.5
+        return contiguousUs || alaska || hawaii || puertoRico
+    }
+}
+
+/**
+ * Battery-optimized GPS speed & optional OSM speed-limit provider:
+ * - Automatically uses `mph` in the US and `km/h` outside the US, or obeys manual user override.
+ * - Only runs while navigation is active AND at least one `.rpk` client is connected.
+ * - Skips Overpass network requests completely unless Show Speed Limits is enabled.
+ */
+class SpeedLimitProvider(
+    private val context: Context,
+    private val onSpeedUpdated: (currentSpeed: Int?, speedLimit: Int?, speedUnit: String) -> Unit
+) : LocationListener {
+
+    private val locationManager = context.getSystemService(LocationManager::class.java)
+    private val telephonyManager = context.getSystemService(TelephonyManager::class.java)
+    private val executor = Executors.newSingleThreadExecutor()
+
+    @Volatile
+    private var running = false
+
+    @Volatile
+    private var speedUnitMode: SpeedUnitMode = SpeedUnitMode.AUTO
+
+    @Volatile
+    private var showSpeedLimit: Boolean = false
+
+    @Volatile
+    private var speedLimitMargin: Int = 5
+
+    @Volatile
+    private var lastEmittedSpeed: Int? = null
+
+    @Volatile
+    private var lastSpeedLimit: Int? = null
+
+    @Volatile
+    private var lastSpeedUnit: String = "mph"
+
+    private var lastSpeedEmitTimeMs: Long = 0L
+    private var lastQueryTimeMs: Long = 0L
+    private var lastQueryLocation: Location? = null
+    private var lastFixLocation: Location? = null
+    private var lastFixTimeMs: Long = 0L
+
+    fun updatePreferences(
+        unitMode: SpeedUnitMode,
+        showSpeedLimit: Boolean,
+        speedLimitMargin: Int = 5
+    ) {
+        val unitModeChanged = this.speedUnitMode != unitMode
+        val limitToggledOn = !this.showSpeedLimit && showSpeedLimit
+        this.speedUnitMode = unitMode
+        this.showSpeedLimit = showSpeedLimit
+        this.speedLimitMargin = speedLimitMargin.coerceIn(0, 25)
+
+        if (!showSpeedLimit) lastSpeedLimit = null
+        if (unitModeChanged || limitToggledOn) {
+            lastQueryTimeMs = 0L
+            lastQueryLocation = null
+        }
+
+        val useMetric = resolveUseMetric(lastFixLocation)
+        lastSpeedUnit = if (useMetric) "km/h" else "mph"
+        if (running) {
+            onSpeedUpdated(lastEmittedSpeed, if (showSpeedLimit) lastSpeedLimit else null, lastSpeedUnit)
+        }
+    }
+
+    private fun resolveUseMetric(location: Location?): Boolean {
+        return when (speedUnitMode) {
+            SpeedUnitMode.MPH -> false
+            SpeedUnitMode.KMH -> true
+            SpeedUnitMode.AUTO -> {
+                val netCountry = runCatching { telephonyManager?.networkCountryIso?.trim()?.lowercase() }.getOrNull()
+                if (!netCountry.isNullOrEmpty() && netCountry.length == 2) {
+                    return netCountry != "us"
+                }
+                if (location != null) {
+                    return !OsmMaxSpeedParser.isLikelyUsCoordinates(location.latitude, location.longitude)
+                }
+                !Locale.getDefault().country.equals("US", ignoreCase = true)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun start() {
+        if (running) return
+        val hasFine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) return
+
+        val lm = locationManager ?: return
+        running = true
+        runCatching {
+            val useGps = hasFine && lm.isProviderEnabled(LocationManager.GPS_PROVIDER)
+            if (useGps) {
+                lm.requestLocationUpdates(
+                    LocationManager.GPS_PROVIDER,
+                    2000L,
+                    5f,
+                    this,
+                    Looper.getMainLooper()
+                )
+            }
+            if (lm.allProviders.contains(LocationManager.PASSIVE_PROVIDER)) {
+                lm.requestLocationUpdates(
+                    LocationManager.PASSIVE_PROVIDER,
+                    2500L,
+                    10f,
+                    this,
+                    Looper.getMainLooper()
+                )
+            } else if (!useGps && lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                lm.requestLocationUpdates(
+                    LocationManager.NETWORK_PROVIDER,
+                    3000L,
+                    15f,
+                    this,
+                    Looper.getMainLooper()
+                )
+            }
+
+            val recentFix = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                ?: lm.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER)
+            if (recentFix != null && (System.currentTimeMillis() - recentFix.time) < 60_000L) {
+                onLocationChanged(recentFix)
+            }
+        }
+    }
+
+    fun stop() {
+        if (!running) return
+        running = false
+        runCatching { locationManager?.removeUpdates(this) }
+        lastEmittedSpeed = null
+        lastSpeedLimit = null
+        lastSpeedEmitTimeMs = 0L
+        lastFixLocation = null
+        lastFixTimeMs = 0L
+    }
+
+    override fun onLocationChanged(location: Location) {
+        if (!running) return
+        val now = System.currentTimeMillis()
+        val useMetric = resolveUseMetric(location)
+        val unit = if (useMetric) "km/h" else "mph"
+        val unitChanged = unit != lastSpeedUnit
+        if (unitChanged) {
+            lastSpeedUnit = unit
+            lastSpeedLimit = null
+        }
+
+        val speedMps: Float? = when {
+            location.hasSpeed() -> location.speed
+            else -> estimateSpeedMpsFromPreviousFix(location, now)
+        }
+        val speedInUnit = if (speedMps != null) {
+            val raw = (speedMps * if (useMetric) 3.6f else 2.236936f).roundToInt()
+            if (raw < 2) 0 else raw
+        } else {
+            lastEmittedSpeed
+        }
+        val speedMphForThresholds = if (speedMps != null) {
+            (speedMps * 2.236936f).roundToInt()
+        } else {
+            if (useMetric) ((lastEmittedSpeed ?: 0) * 0.621371).roundToInt() else (lastEmittedSpeed ?: 0)
+        }
+
+        lastFixLocation = Location(location)
+        lastFixTimeMs = now
+
+        val speedChanged = speedInUnit != null && shouldEmitSpeed(speedInUnit, now)
+        if (speedChanged || unitChanged) {
+            if (speedInUnit != null) {
+                lastEmittedSpeed = speedInUnit
+                lastSpeedEmitTimeMs = now
+            }
+            onSpeedUpdated(
+                lastEmittedSpeed,
+                if (showSpeedLimit) lastSpeedLimit else null,
+                lastSpeedUnit
+            )
+        }
+
+        if (!showSpeedLimit) return
+
+        val movingFastEnough = lastQueryLocation == null || speedMphForThresholds >= MIN_DRIVING_SPEED_MPH
+        val prevLoc = lastQueryLocation
+        val movedEnough = prevLoc == null || location.distanceTo(prevLoc) >= MIN_QUERY_DISTANCE_M
+        val cooledDown = (now - lastQueryTimeMs) >= MIN_QUERY_INTERVAL_MS
+
+        if (movingFastEnough && movedEnough && cooledDown) {
+            lastQueryTimeMs = now
+            lastQueryLocation = Location(location)
+            val lat = location.latitude
+            val lon = location.longitude
+            executor.execute {
+                val limit = fetchOsmSpeedLimit(lat, lon, useMetric)
+                if (running && showSpeedLimit && limit != null && limit != lastSpeedLimit) {
+                    lastSpeedLimit = limit
+                    onSpeedUpdated(lastEmittedSpeed, lastSpeedLimit, lastSpeedUnit)
+                }
+            }
+        }
+    }
+
+    private fun estimateSpeedMpsFromPreviousFix(current: Location, nowMs: Long): Float? {
+        val prev = lastFixLocation ?: return null
+        val dtSec = (nowMs - lastFixTimeMs) / 1000.0
+        if (dtSec < 1.5 || dtSec > 10.0) return null
+        if (current.hasAccuracy() && current.accuracy > 25f) return null
+        val meters = prev.distanceTo(current).toDouble()
+        val mps = meters / dtSec
+        if (mps < 0.0 || mps > 70.0) return null
+        return mps.toFloat()
+    }
+
+    private fun shouldEmitSpeed(nextSpeed: Int, nowMs: Long): Boolean {
+        val prev = lastEmittedSpeed ?: return true
+        if (nextSpeed == prev) return false
+        val limit = lastSpeedLimit
+        val crossedLimit = limit != null && ((prev >= limit + speedLimitMargin) != (nextSpeed >= limit + speedLimitMargin))
+        if (crossedLimit) return true
+        if (abs(nextSpeed - prev) >= SPEED_DELTA_THRESHOLD) return true
+        return (nowMs - lastSpeedEmitTimeMs) >= SPEED_EMIT_MIN_INTERVAL_MS
+    }
+
+    private fun fetchOsmSpeedLimit(lat: Double, lon: Double, useMetric: Boolean): Int? {
+        return runCatching {
+            val query = "[out:json][timeout:6];way(around:35,$lat,$lon)[\"maxspeed\"];out tags;"
+            val encoded = URLEncoder.encode(query, StandardCharsets.UTF_8.name())
+            val conn = (URL("https://overpass-api.de/api/interpreter?data=$encoded").openConnection() as HttpURLConnection)
+            conn.requestMethod = "GET"
+            conn.connectTimeout = 5000
+            conn.readTimeout = 6000
+            conn.setRequestProperty("User-Agent", "RayNeoGMapsNavHUD/1.0")
+            try {
+                if (conn.responseCode != 200) return null
+                val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                OsmMaxSpeedParser.parseOverpassJson(body, useMetric)
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
+    }
+
+    companion object {
+        private const val MIN_QUERY_INTERVAL_MS = 30_000L
+        private const val MIN_QUERY_DISTANCE_M = 350f
+        private const val MIN_DRIVING_SPEED_MPH = 5
+        private const val SPEED_DELTA_THRESHOLD = 2
+        private const val SPEED_EMIT_MIN_INTERVAL_MS = 3_000L
+    }
+}
