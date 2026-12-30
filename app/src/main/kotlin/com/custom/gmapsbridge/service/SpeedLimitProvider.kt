@@ -89,6 +89,7 @@ class SpeedLimitProvider(
     private val locationManager = context.getSystemService(LocationManager::class.java)
     private val telephonyManager = context.getSystemService(TelephonyManager::class.java)
     private val executor = Executors.newSingleThreadExecutor()
+    private val speedSmoother = SpeedSmoother()
 
     @Volatile
     private var running = false
@@ -210,6 +211,7 @@ class SpeedLimitProvider(
         if (!running) return
         running = false
         runCatching { locationManager?.removeUpdates(this) }
+        speedSmoother.reset()
         lastEmittedSpeed = null
         lastSpeedLimit = null
         lastSpeedEmitTimeMs = 0L
@@ -225,6 +227,11 @@ class SpeedLimitProvider(
     override fun onLocationChanged(location: Location) {
         if (!running) return
         val now = System.currentTimeMillis()
+        val accuracy = if (location.hasAccuracy()) location.accuracy else null
+        if (accuracy != null && accuracy > SpeedSmoother.MAX_ACCEPTABLE_ACCURACY_M) {
+            return
+        }
+
         val useMetric = resolveUseMetric(location)
         val unit = if (useMetric) "km/h" else "mph"
         val unitChanged = unit != lastSpeedUnit
@@ -233,18 +240,23 @@ class SpeedLimitProvider(
             lastSpeedLimit = null
         }
 
-        val speedMps: Float? = when {
+        val rawSpeedMps: Float? = when {
             location.hasSpeed() -> location.speed
             else -> estimateSpeedMpsFromPreviousFix(location, now)
         }
-        val speedInUnit = if (speedMps != null) {
-            val raw = (speedMps * if (useMetric) 3.6f else 2.236936f).roundToInt()
+        val smoothedSpeedMps: Double? = if (rawSpeedMps != null) {
+            speedSmoother.addSample(rawSpeedMps.toDouble(), accuracy, now)
+        } else {
+            null
+        }
+        val speedInUnit = if (smoothedSpeedMps != null) {
+            val raw = (smoothedSpeedMps * if (useMetric) 3.6 else 2.236936).roundToInt()
             if (raw < 2) 0 else raw
         } else {
             lastEmittedSpeed
         }
-        val speedMphForThresholds = if (speedMps != null) {
-            (speedMps * 2.236936f).roundToInt()
+        val speedMphForThresholds = if (smoothedSpeedMps != null) {
+            (smoothedSpeedMps * 2.236936).roundToInt()
         } else {
             if (useMetric) ((lastEmittedSpeed ?: 0) * 0.621371).roundToInt() else (lastEmittedSpeed ?: 0)
         }
@@ -300,7 +312,11 @@ class SpeedLimitProvider(
 
     private fun shouldEmitSpeed(nextSpeed: Int, nowMs: Long): Boolean {
         val prev = lastEmittedSpeed ?: return true
-        if (nextSpeed == prev) return false
+        if (nextSpeed == prev) {
+            // While moving at a steady speed (e.g. cruise control or steady walk), still feed the
+            // sustained travel-mode classifier every 2s; NavStateDeduplicator suppresses duplicate WS frames.
+            return nextSpeed > 0 && (nowMs - lastSpeedEmitTimeMs) >= STEADY_SPEED_SAMPLE_INTERVAL_MS
+        }
         val limit = lastSpeedLimit
         val crossedLimit = limit != null && ((prev >= limit + speedLimitMargin) != (nextSpeed >= limit + speedLimitMargin))
         if (crossedLimit) return true
@@ -333,5 +349,6 @@ class SpeedLimitProvider(
         private const val MIN_DRIVING_SPEED_MPH = 5
         private const val SPEED_DELTA_THRESHOLD = 2
         private const val SPEED_EMIT_MIN_INTERVAL_MS = 3_000L
+        private const val STEADY_SPEED_SAMPLE_INTERVAL_MS = 2_000L
     }
 }

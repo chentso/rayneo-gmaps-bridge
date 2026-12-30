@@ -151,9 +151,9 @@ object BridgeStateHolder {
         _state.value = _state.value.copy(latestRaw = raw)
     }
 
-    @Volatile
-    private var inferredModeFromSpeed: TravelMode = TravelMode.UNKNOWN
+    private val speedModeClassifier = SpeedModeClassifier()
 
+    @Synchronized
     fun onLiveSpeedUpdated(
         currentSpeed: Int?,
         speedLimit: Int?,
@@ -163,22 +163,19 @@ object BridgeStateHolder {
         liveSpeedLimitValue = if (prefShowSpeedLimit) speedLimit else null
         liveSpeedUnit = speedUnit
         val speedMph = if (currentSpeed != null) {
-            if (speedUnit.lowercase().contains("km")) (currentSpeed * 0.621371).toInt() else currentSpeed
+            if (speedUnit.lowercase().contains("km")) currentSpeed * 0.621371 else currentSpeed.toDouble()
         } else {
             null
         }
-        if (speedMph != null) {
-            inferredModeFromSpeed = when {
-                speedMph >= 18 -> TravelMode.DRIVING
-                speedMph in 8..16 -> if (inferredModeFromSpeed == TravelMode.DRIVING) TravelMode.DRIVING else TravelMode.CYCLING
-                speedMph in 2..5 -> if (inferredModeFromSpeed == TravelMode.UNKNOWN) TravelMode.WALKING else inferredModeFromSpeed
-                else -> inferredModeFromSpeed
-            }
+        val inferredMode = if (speedMph != null) {
+            speedModeClassifier.recordSpeedMph(speedMph, System.currentTimeMillis())
+        } else {
+            speedModeClassifier.getCurrentMode()
         }
         val current = _state.value.latestEvent
         if (current is NavEvent.Update && current.payload.source == "google_maps") {
             val resolvedMode = if (current.payload.travelMode == TravelMode.UNKNOWN) {
-                inferredModeFromSpeed
+                inferredMode
             } else {
                 current.payload.travelMode
             }
@@ -198,7 +195,7 @@ object BridgeStateHolder {
 
     fun publishNavUpdate(payload: NavUpdatePayload, bypassDedup: Boolean = false) {
         val resolvedMode = if (payload.source == "google_maps" && payload.travelMode == TravelMode.UNKNOWN) {
-            inferredModeFromSpeed
+            synchronized(this) { speedModeClassifier.getCurrentMode() }
         } else {
             payload.travelMode
         }
@@ -230,7 +227,7 @@ object BridgeStateHolder {
     }
 
     fun publishNavIdle(reason: String = "notification_cleared", bypassDedup: Boolean = false) {
-        inferredModeFromSpeed = TravelMode.UNKNOWN
+        synchronized(this) { speedModeClassifier.reset() }
         if (!bypassDedup && !deduplicator.shouldEmitIdle()) {
             return
         }
