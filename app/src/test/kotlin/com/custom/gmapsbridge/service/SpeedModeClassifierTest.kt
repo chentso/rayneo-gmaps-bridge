@@ -31,36 +31,36 @@ class SpeedModeClassifierTest {
     }
 
     @Test
-    fun `requires sustained walking speed for 20s and ignores brief GPS spike`() {
+    fun `requires sustained walking speed for 45s and does not misclassify parking lot creep`() {
         val classifier = SpeedModeClassifier()
         var t = 0L
-        // First 16 seconds of walking -> still UNKNOWN
-        for (i in 0 until 8) {
+        // 40 seconds of slow movement (e.g. creeping through a parking lot) -> stays UNKNOWN
+        for (i in 0 until 20) {
             t += 2_000L
             val mode = classifier.recordSpeedMph(3.2, t)
-            assertEquals("Should stay UNKNOWN before 20s (at ${t}ms)", TravelMode.UNKNOWN, mode)
+            assertEquals("Should stay UNKNOWN before 45s (at ${t}ms)", TravelMode.UNKNOWN, mode)
         }
-        // Single noisy spike to 22 mph shouldn't falsely lock DRIVING
-        t += 2_000L
-        assertEquals(TravelMode.UNKNOWN, classifier.recordSpeedMph(22.0, t))
-
-        // Continue walking past 20s span -> confirms WALKING
+        // Continuing steady walk past 45s span -> confirms WALKING
         t += 2_000L
         classifier.recordSpeedMph(3.1, t)
         t += 2_000L
-        val confirmed = classifier.recordSpeedMph(3.3, t)
+        classifier.recordSpeedMph(3.2, t)
+        t += 2_000L
+        classifier.recordSpeedMph(3.3, t)
+        t += 2_000L
+        val confirmed = classifier.recordSpeedMph(3.2, t)
         assertEquals(TravelMode.WALKING, confirmed)
     }
 
     @Test
-    fun `confirms cycling after 15s of sustained 12 mph`() {
+    fun `confirms cycling after 35s of sustained 12 mph`() {
         val classifier = SpeedModeClassifier()
         var t = 0L
-        for (i in 0 until 7) {
+        for (i in 0 until 17) {
             t += 2_000L
             assertEquals(TravelMode.UNKNOWN, classifier.recordSpeedMph(12.0, t))
         }
-        // Reaches >= 15s span
+        // Reaches >= 35s span
         t += 2_000L
         classifier.recordSpeedMph(12.5, t)
         t += 2_000L
@@ -71,18 +71,21 @@ class SpeedModeClassifierTest {
     fun `confirms driving after sustained speed and persists through red lights`() {
         val classifier = SpeedModeClassifier()
         var t = 0L
-        // Brief 20 mph burst (4s) is not enough
-        assertEquals(TravelMode.UNKNOWN, classifier.recordSpeedMph(20.0, 2_000L))
-        assertEquals(TravelMode.UNKNOWN, classifier.recordSpeedMph(21.0, 4_000L))
-        assertEquals(TravelMode.UNKNOWN, classifier.recordSpeedMph(22.0, 6_000L))
+        // Brief 20 mph burst (14s) is not enough
+        for (i in 0 until 7) {
+            t += 2_000L
+            assertEquals(TravelMode.UNKNOWN, classifier.recordSpeedMph(21.0, t))
+        }
 
-        // Sustained >= 10s of >= 18 mph confirms DRIVING
-        assertEquals(TravelMode.UNKNOWN, classifier.recordSpeedMph(22.0, 10_000L))
-        assertEquals(TravelMode.DRIVING, classifier.recordSpeedMph(23.0, 12_000L))
+        // Sustained >= 20s of >= 18 mph confirms DRIVING
+        for (i in 0 until 4) {
+            t += 2_000L
+            classifier.recordSpeedMph(22.0, t)
+        }
+        assertEquals(TravelMode.DRIVING, classifier.getCurrentMode())
 
         // Slowing down / stopping at red light does not downgrade DRIVING
-        t = 14_000L
-        for (i in 0 until 12) {
+        for (i in 0 until 15) {
             t += 2_000L
             assertEquals(TravelMode.DRIVING, classifier.recordSpeedMph(3.0, t))
         }

@@ -115,16 +115,17 @@ class SpeedModeClassifier {
             window.removeFirst()
         }
 
-        if (window.size < 3) return currentMode
+        if (window.size < 5) return currentMode
 
         val spanMs = window.last().timeMs - window.first().timeMs
         val sorted = window.map { it.speedMph }.sorted()
         val median = sorted[sorted.size / 2]
         val p80 = sorted[((sorted.size - 1) * 0.8).toInt()]
+        val maxSpeed = sorted.last()
 
-        // 1. Driving: high speed (>= 28 mph) sustained >= 6s, or city driving (>= 18 mph) sustained >= 10s
+        // 1. Driving: high speed (>= 28 mph) sustained >= 10s, or city driving (>= 18 mph) sustained >= 20s
         val fastDrivingSamples = window.filter { it.speedMph >= 28.0 }
-        if (fastDrivingSamples.size >= 3 &&
+        if (fastDrivingSamples.size >= 5 &&
             (fastDrivingSamples.last().timeMs - fastDrivingSamples.first().timeMs) >= FAST_DRIVE_CONFIRM_MS
         ) {
             currentMode = TravelMode.DRIVING
@@ -132,7 +133,7 @@ class SpeedModeClassifier {
         }
 
         val drivingSamples = window.filter { it.speedMph >= 18.0 }
-        if (drivingSamples.size >= 4 &&
+        if (drivingSamples.size >= 8 &&
             (drivingSamples.last().timeMs - drivingSamples.first().timeMs) >= DRIVE_CONFIRM_MS &&
             p80 >= 18.0
         ) {
@@ -140,14 +141,15 @@ class SpeedModeClassifier {
             return currentMode
         }
 
-        // Once driving is confirmed for a trip, don't downgrade on slow traffic
+        // Once driving is confirmed for a trip, don't downgrade on slow traffic or parking lots
         if (currentMode == TravelMode.DRIVING) return currentMode
 
-        // 2. Cycling: sustained 8..17 mph for >= 15s (at least 5 moving samples)
+        // 2. Cycling: sustained 8..17.5 mph for >= 35s (avoids false positives in parking lots)
         val cyclingSamples = window.filter { it.speedMph in 8.0..17.5 }
-        if (cyclingSamples.size >= 5 &&
+        if (cyclingSamples.size >= 12 &&
             (cyclingSamples.last().timeMs - cyclingSamples.first().timeMs) >= CYCLE_CONFIRM_MS &&
-            median in 8.0..17.5
+            median in 8.0..17.0 &&
+            p80 <= 18.0
         ) {
             currentMode = TravelMode.CYCLING
             return currentMode
@@ -155,13 +157,14 @@ class SpeedModeClassifier {
 
         if (currentMode == TravelMode.CYCLING) return currentMode
 
-        // 3. Walking: sustained 1.8..5.5 mph for >= 20s (at least 6 moving samples, no high-speed outliers)
+        // 3. Walking: sustained 1.8..5.5 mph for >= 45s with no car-speed bursts (avoids parking lot creep)
         val walkingSamples = window.filter { it.speedMph in 1.8..5.5 }
-        if (walkingSamples.size >= 6 &&
+        if (walkingSamples.size >= 14 &&
             spanMs >= WALK_CONFIRM_MS &&
             (walkingSamples.last().timeMs - walkingSamples.first().timeMs) >= WALK_CONFIRM_MS &&
-            median in 1.8..5.5 &&
-            p80 <= 6.5
+            median in 1.8..5.2 &&
+            p80 <= 6.0 &&
+            maxSpeed < 8.0
         ) {
             currentMode = TravelMode.WALKING
             return currentMode
@@ -171,10 +174,10 @@ class SpeedModeClassifier {
     }
 
     companion object {
-        private const val WINDOW_MS = 35_000L
-        private const val FAST_DRIVE_CONFIRM_MS = 6_000L
-        private const val DRIVE_CONFIRM_MS = 10_000L
-        private const val CYCLE_CONFIRM_MS = 15_000L
-        private const val WALK_CONFIRM_MS = 20_000L
+        private const val WINDOW_MS = 90_000L
+        private const val FAST_DRIVE_CONFIRM_MS = 10_000L
+        private const val DRIVE_CONFIRM_MS = 20_000L
+        private const val CYCLE_CONFIRM_MS = 35_000L
+        private const val WALK_CONFIRM_MS = 45_000L
     }
 }
