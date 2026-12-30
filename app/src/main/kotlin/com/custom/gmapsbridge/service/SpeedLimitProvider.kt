@@ -20,12 +20,49 @@ import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+data class OsmRoadContext(
+    val speedLimit: Int?,
+    val roadClass: OsmRoadClass
+)
+
 /**
- * Pure parser for OpenStreetMap Overpass `maxspeed` responses and US region bounding checks.
+ * Pure parser for OpenStreetMap Overpass `maxspeed` + `highway` responses and US region bounding checks.
  */
 object OsmMaxSpeedParser {
     private val MAXSPEED_JSON_REGEX = Regex(""""maxspeed"\s*:\s*"([^"]+)"""")
+    private val HIGHWAY_JSON_REGEX = Regex(""""highway"\s*:\s*"([^"]+)"""")
     private val NUMBER_REGEX = Regex("""(\d+(?:\.\d+)?)""")
+
+    private val MOTORWAY_TYPES = setOf("motorway", "motorway_link", "trunk", "trunk_link")
+    private val CAR_ROAD_TYPES = setOf(
+        "motorway", "motorway_link", "trunk", "trunk_link",
+        "primary", "primary_link", "secondary", "secondary_link",
+        "tertiary", "tertiary_link", "unclassified", "residential",
+        "living_street", "service", "road", "track"
+    )
+    private val PEDESTRIAN_TYPES = setOf("footway", "pedestrian", "steps", "path", "bridleway")
+
+    fun parseRoadContext(json: String, useMetric: Boolean): OsmRoadContext {
+        val speedLimit = parseOverpassJson(json, useMetric)
+        val highways = HIGHWAY_JSON_REGEX.findAll(json)
+            .map { it.groupValues[1].trim().lowercase() }
+            .toSet()
+
+        val hasCarRoad = highways.any { it in CAR_ROAD_TYPES }
+        val hasMotorway = highways.any { it in MOTORWAY_TYPES }
+        val hasCycleway = "cycleway" in highways
+        val hasPedestrian = highways.any { it in PEDESTRIAN_TYPES }
+
+        val roadClass = when {
+            highways.isEmpty() -> OsmRoadClass.NONE
+            hasMotorway && !hasCycleway && !hasPedestrian -> OsmRoadClass.CAR_ONLY
+            hasCarRoad -> OsmRoadClass.MIXED_OR_ROAD
+            hasCycleway -> OsmRoadClass.CYCLEWAY_ONLY
+            hasPedestrian -> OsmRoadClass.PEDESTRIAN_ONLY
+            else -> OsmRoadClass.NONE
+        }
+        return OsmRoadContext(speedLimit = speedLimit, roadClass = roadClass)
+    }
 
     fun parseOverpassJsonToMph(json: String): Int? = parseOverpassJson(json, useMetric = false)
 
@@ -83,7 +120,7 @@ object OsmMaxSpeedParser {
  */
 class SpeedLimitProvider(
     private val context: Context,
-    private val onSpeedUpdated: (currentSpeed: Int?, speedLimit: Int?, speedUnit: String) -> Unit
+    private val onSpeedUpdated: (currentSpeed: Int?, speedLimit: Int?, speedUnit: String, osmRoadClass: OsmRoadClass) -> Unit
 ) : LocationListener {
 
     private val locationManager = context.getSystemService(LocationManager::class.java)
@@ -138,7 +175,7 @@ class SpeedLimitProvider(
         val useMetric = resolveUseMetric(lastFixLocation)
         lastSpeedUnit = if (useMetric) "km/h" else "mph"
         if (running) {
-            onSpeedUpdated(lastEmittedSpeed, if (showSpeedLimit) lastSpeedLimit else null, lastSpeedUnit)
+            onSpeedUpdated(lastEmittedSpeed, if (showSpeedLimit) lastSpeedLimit else null, lastSpeedUnit, OsmRoadClass.NONE)
         }
     }
 
@@ -273,27 +310,35 @@ class SpeedLimitProvider(
             onSpeedUpdated(
                 lastEmittedSpeed,
                 if (showSpeedLimit) lastSpeedLimit else null,
-                lastSpeedUnit
+                lastSpeedUnit,
+                OsmRoadClass.NONE
             )
         }
 
         if (!showSpeedLimit) return
 
-        val movingFastEnough = lastQueryLocation == null || speedMphForThresholds >= MIN_DRIVING_SPEED_MPH
+        val movingEnough = lastQueryLocation == null || speedMphForThresholds >= MIN_QUERY_SPEED_MPH
         val prevLoc = lastQueryLocation
         val movedEnough = prevLoc == null || location.distanceTo(prevLoc) >= MIN_QUERY_DISTANCE_M
         val cooledDown = (now - lastQueryTimeMs) >= MIN_QUERY_INTERVAL_MS
 
-        if (movingFastEnough && movedEnough && cooledDown) {
+        if (movingEnough && movedEnough && cooledDown) {
             lastQueryTimeMs = now
             lastQueryLocation = Location(location)
             val lat = location.latitude
             val lon = location.longitude
+            val tightAccuracy = accuracy != null && accuracy <= TIGHT_ROAD_CLASS_ACCURACY_M
             executor.execute {
-                val limit = fetchOsmSpeedLimit(lat, lon, useMetric)
-                if (running && showSpeedLimit && limit != null && limit != lastSpeedLimit) {
-                    lastSpeedLimit = limit
-                    onSpeedUpdated(lastEmittedSpeed, lastSpeedLimit, lastSpeedUnit)
+                val ctx = fetchOsmRoadContext(lat, lon, useMetric)
+                if (running && showSpeedLimit && ctx != null) {
+                    val limitChanged = ctx.speedLimit != null && ctx.speedLimit != lastSpeedLimit
+                    if (limitChanged) {
+                        lastSpeedLimit = ctx.speedLimit
+                    }
+                    val reportedClass = if (tightAccuracy) ctx.roadClass else OsmRoadClass.NONE
+                    if (limitChanged || reportedClass != OsmRoadClass.NONE) {
+                        onSpeedUpdated(lastEmittedSpeed, lastSpeedLimit, lastSpeedUnit, reportedClass)
+                    }
                 }
             }
         }
@@ -324,9 +369,9 @@ class SpeedLimitProvider(
         return (nowMs - lastSpeedEmitTimeMs) >= SPEED_EMIT_MIN_INTERVAL_MS
     }
 
-    private fun fetchOsmSpeedLimit(lat: Double, lon: Double, useMetric: Boolean): Int? {
+    private fun fetchOsmRoadContext(lat: Double, lon: Double, useMetric: Boolean): OsmRoadContext? {
         return runCatching {
-            val query = "[out:json][timeout:6];way(around:35,$lat,$lon)[\"maxspeed\"];out tags;"
+            val query = "[out:json][timeout:6];way(around:25,$lat,$lon)[\"highway\"];out tags;"
             val encoded = URLEncoder.encode(query, StandardCharsets.UTF_8.name())
             val conn = (URL("https://overpass-api.de/api/interpreter?data=$encoded").openConnection() as HttpURLConnection)
             conn.requestMethod = "GET"
@@ -336,7 +381,7 @@ class SpeedLimitProvider(
             try {
                 if (conn.responseCode != 200) return null
                 val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-                OsmMaxSpeedParser.parseOverpassJson(body, useMetric)
+                OsmMaxSpeedParser.parseRoadContext(body, useMetric)
             } finally {
                 conn.disconnect()
             }
@@ -345,8 +390,9 @@ class SpeedLimitProvider(
 
     companion object {
         private const val MIN_QUERY_INTERVAL_MS = 30_000L
-        private const val MIN_QUERY_DISTANCE_M = 350f
-        private const val MIN_DRIVING_SPEED_MPH = 5
+        private const val MIN_QUERY_DISTANCE_M = 60f
+        private const val MIN_QUERY_SPEED_MPH = 2
+        private const val TIGHT_ROAD_CLASS_ACCURACY_M = 12f
         private const val SPEED_DELTA_THRESHOLD = 2
         private const val SPEED_EMIT_MIN_INTERVAL_MS = 3_000L
         private const val STEADY_SPEED_SAMPLE_INTERVAL_MS = 2_000L

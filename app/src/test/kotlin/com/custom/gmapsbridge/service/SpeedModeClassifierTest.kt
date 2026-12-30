@@ -94,4 +94,48 @@ class SpeedModeClassifierTest {
         classifier.reset()
         assertEquals(TravelMode.UNKNOWN, classifier.getCurrentMode())
     }
+
+    @Test
+    fun `parses OSM road context and ignores sidewalks next to car roads`() {
+        val parkPathJson = """{"elements":[{"tags":{"highway":"footway"}},{"tags":{"highway":"path"}}]}"""
+        val parkCtx = OsmMaxSpeedParser.parseRoadContext(parkPathJson, useMetric = false)
+        assertEquals(OsmRoadClass.PEDESTRIAN_ONLY, parkCtx.roadClass)
+        assertNull(parkCtx.speedLimit)
+
+        val sidewalkNextToStreetJson = """{"elements":[{"tags":{"highway":"footway"}},{"tags":{"highway":"residential","maxspeed":"25 mph"}}]}"""
+        val streetCtx = OsmMaxSpeedParser.parseRoadContext(sidewalkNextToStreetJson, useMetric = false)
+        assertEquals(OsmRoadClass.MIXED_OR_ROAD, streetCtx.roadClass)
+        assertEquals(25, streetCtx.speedLimit)
+
+        val bikeTrailJson = """{"elements":[{"tags":{"highway":"cycleway"}}]}"""
+        assertEquals(OsmRoadClass.CYCLEWAY_ONLY, OsmMaxSpeedParser.parseRoadContext(bikeTrailJson, false).roadClass)
+
+        val highwayJson = """{"elements":[{"tags":{"highway":"motorway","maxspeed":"60 mph"}}]}"""
+        val hwyCtx = OsmMaxSpeedParser.parseRoadContext(highwayJson, false)
+        assertEquals(OsmRoadClass.CAR_ONLY, hwyCtx.roadClass)
+        assertEquals(60, hwyCtx.speedLimit)
+    }
+
+    @Test
+    fun `requires 2 consecutive off-car OSM hits and resets streak near car roads`() {
+        val classifier = SpeedModeClassifier()
+        // 1st pedestrian hit is not enough
+        assertEquals(TravelMode.UNKNOWN, classifier.recordOsmRoadClass(OsmRoadClass.PEDESTRIAN_ONLY, 3.0))
+        // Passing a car road resets streak
+        assertEquals(TravelMode.UNKNOWN, classifier.recordOsmRoadClass(OsmRoadClass.MIXED_OR_ROAD, 3.0))
+        // Single hit again still UNKNOWN
+        assertEquals(TravelMode.UNKNOWN, classifier.recordOsmRoadClass(OsmRoadClass.PEDESTRIAN_ONLY, 3.0))
+        // 2nd consecutive off-car pedestrian hit confirms WALKING
+        assertEquals(TravelMode.WALKING, classifier.recordOsmRoadClass(OsmRoadClass.PEDESTRIAN_ONLY, 3.0))
+
+        // Bike trail confirms CYCLING on 2nd consecutive hit
+        classifier.reset()
+        assertEquals(TravelMode.UNKNOWN, classifier.recordOsmRoadClass(OsmRoadClass.CYCLEWAY_ONLY, 11.0))
+        assertEquals(TravelMode.CYCLING, classifier.recordOsmRoadClass(OsmRoadClass.CYCLEWAY_ONLY, 11.0))
+
+        // Motorway confirms DRIVING on 2nd consecutive hit
+        classifier.reset()
+        assertEquals(TravelMode.UNKNOWN, classifier.recordOsmRoadClass(OsmRoadClass.CAR_ONLY, 45.0))
+        assertEquals(TravelMode.DRIVING, classifier.recordOsmRoadClass(OsmRoadClass.CAR_ONLY, 45.0))
+    }
 }

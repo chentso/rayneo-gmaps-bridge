@@ -93,8 +93,8 @@ class BridgeForegroundService : Service() {
             )
             server.start()
             wsServer = server
-            val speedProvider = SpeedLimitProvider(this) { speed, limit, unit ->
-                BridgeStateHolder.onLiveSpeedUpdated(speed, limit, unit)
+            val speedProvider = SpeedLimitProvider(this) { speed, limit, unit, roadClass ->
+                BridgeStateHolder.onLiveSpeedUpdated(speed, limit, unit, roadClass)
             }
             speedProvider.updatePreferences(
                 unitMode = settings.speedUnitMode,

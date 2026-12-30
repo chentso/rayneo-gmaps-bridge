@@ -157,7 +157,8 @@ object BridgeStateHolder {
     fun onLiveSpeedUpdated(
         currentSpeed: Int?,
         speedLimit: Int?,
-        speedUnit: String = "mph"
+        speedUnit: String = "mph",
+        osmRoadClass: OsmRoadClass = OsmRoadClass.NONE
     ) {
         liveSpeedValue = currentSpeed
         liveSpeedLimitValue = if (prefShowSpeedLimit) speedLimit else null
@@ -167,10 +168,13 @@ object BridgeStateHolder {
         } else {
             null
         }
-        val inferredMode = if (speedMph != null) {
+        var inferredMode = if (speedMph != null) {
             speedModeClassifier.recordSpeedMph(speedMph, System.currentTimeMillis())
         } else {
             speedModeClassifier.getCurrentMode()
+        }
+        if (osmRoadClass != OsmRoadClass.NONE) {
+            inferredMode = speedModeClassifier.recordOsmRoadClass(osmRoadClass, speedMph)
         }
         val current = _state.value.latestEvent
         if (current is NavEvent.Update && current.payload.source == "google_maps") {

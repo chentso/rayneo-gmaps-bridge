@@ -81,9 +81,17 @@ class SpeedSmoother(
     }
 }
 
+enum class OsmRoadClass {
+    NONE,
+    CAR_ONLY,
+    MIXED_OR_ROAD,
+    CYCLEWAY_ONLY,
+    PEDESTRIAN_ONLY
+}
+
 /**
  * Classifies [TravelMode] from sustained smoothed GPS speed over a rolling window,
- * preventing brief GPS drift or single spikes from misclassifying walking, cycling, or driving.
+ * optionally reinforced by consecutive tight-accuracy OSM non-car/motorway road-class hits.
  */
 class SpeedModeClassifier {
 
@@ -91,12 +99,68 @@ class SpeedModeClassifier {
 
     private val window = ArrayDeque<SpeedSample>()
     private var currentMode: TravelMode = TravelMode.UNKNOWN
+    private var offCarPedStreak = 0
+    private var offCarCycleStreak = 0
+    private var motorwayStreak = 0
 
     fun getCurrentMode(): TravelMode = currentMode
 
     fun reset() {
         window.clear()
         currentMode = TravelMode.UNKNOWN
+        offCarPedStreak = 0
+        offCarCycleStreak = 0
+        motorwayStreak = 0
+    }
+
+    /**
+     * Ingests an OSM road-class observation from a tight-accuracy GPS fix (<= 12m).
+     * Requires 2 consecutive non-car or motorway hits to confirm a travel mode,
+     * and resets off-car streaks whenever a normal car road is nearby (filters sidewalks).
+     */
+    fun recordOsmRoadClass(roadClass: OsmRoadClass, smoothedSpeedMph: Double?): TravelMode {
+        when (roadClass) {
+            OsmRoadClass.CAR_ONLY -> {
+                offCarPedStreak = 0
+                offCarCycleStreak = 0
+                motorwayStreak++
+                if (motorwayStreak >= 2) {
+                    currentMode = TravelMode.DRIVING
+                }
+            }
+            OsmRoadClass.CYCLEWAY_ONLY -> {
+                motorwayStreak = 0
+                offCarPedStreak = 0
+                offCarCycleStreak++
+                if (offCarCycleStreak >= 2 && currentMode != TravelMode.DRIVING) {
+                    currentMode = if (smoothedSpeedMph != null && smoothedSpeedMph < 4.5) {
+                        TravelMode.WALKING
+                    } else {
+                        TravelMode.CYCLING
+                    }
+                }
+            }
+            OsmRoadClass.PEDESTRIAN_ONLY -> {
+                motorwayStreak = 0
+                offCarCycleStreak = 0
+                offCarPedStreak++
+                if (offCarPedStreak >= 2 && currentMode != TravelMode.DRIVING) {
+                    currentMode = if (smoothedSpeedMph != null && smoothedSpeedMph in 7.0..17.5) {
+                        TravelMode.CYCLING
+                    } else {
+                        TravelMode.WALKING
+                    }
+                }
+            }
+            OsmRoadClass.MIXED_OR_ROAD -> {
+                // Car road is within 25m (e.g. sidewalk next to street) -> reset off-car streaks
+                offCarPedStreak = 0
+                offCarCycleStreak = 0
+                motorwayStreak = 0
+            }
+            OsmRoadClass.NONE -> Unit
+        }
+        return currentMode
     }
 
     /**
