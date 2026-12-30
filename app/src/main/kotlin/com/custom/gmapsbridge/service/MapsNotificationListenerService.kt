@@ -5,13 +5,19 @@ import android.app.UiModeManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Icon
+import android.os.Build
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import com.custom.gmapsbridge.parser.GoogleMapsNotificationParser
 import com.custom.gmapsbridge.parser.ManeuverType
 import com.custom.gmapsbridge.parser.RawNotificationInput
+import com.custom.gmapsbridge.server.BridgePreferences
 
 class MapsNotificationListenerService : NotificationListenerService() {
+
+    @Volatile
+    private var activeNavNotificationKey: String? = null
 
     override fun onListenerConnected() {
         super.onListenerConnected()
@@ -38,6 +44,13 @@ class MapsNotificationListenerService : NotificationListenerService() {
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         if (sbn == null) return
         if (sbn.packageName != GoogleMapsNotificationParser.GOOGLE_MAPS_PACKAGE) return
+        val trackedKey = activeNavNotificationKey
+        if (trackedKey != null) {
+            if (sbn.key != trackedKey) return
+            activeNavNotificationKey = null
+            BridgeStateHolder.publishNavIdle(reason = "notification_cleared")
+            return
+        }
         if (sbn.isOngoing || sbn.notification.category == Notification.CATEGORY_NAVIGATION) {
             BridgeStateHolder.publishNavIdle(reason = "notification_cleared")
         }
@@ -56,6 +69,16 @@ class MapsNotificationListenerService : NotificationListenerService() {
         val uiModeManager = getSystemService(UiModeManager::class.java)
         val isCarMode = uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_CAR
 
+        val colorHex = if (notification.color != 0) String.format("#%08X", notification.color) else null
+        val smallIconInfo = describeIcon(notification.smallIcon, sbn.packageName)
+        @Suppress("DEPRECATION")
+        val trackerIcon = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            extras.getParcelable("android.progressTrackerIcon", Icon::class.java)
+        } else {
+            extras.getParcelable("android.progressTrackerIcon") as? Icon
+        }
+        val trackerIconInfo = describeIcon(trackerIcon, sbn.packageName)
+
         val raw = RawNotificationInput(
             packageName = sbn.packageName,
             title = title,
@@ -65,12 +88,41 @@ class MapsNotificationListenerService : NotificationListenerService() {
             category = notification.category,
             isOngoing = sbn.isOngoing,
             iconHint = iconHint,
-            isCarMode = isCarMode
+            isCarMode = isCarMode,
+            colorHex = colorHex,
+            channelId = notification.channelId,
+            smallIconInfo = smallIconInfo,
+            trackerIconInfo = trackerIconInfo
         )
         BridgeStateHolder.onRawNotificationCaptured(raw)
 
-        val parsed = GoogleMapsNotificationParser.parse(raw) ?: return
-        BridgeStateHolder.publishNavUpdate(parsed)
+        val parsed = GoogleMapsNotificationParser.parse(raw)
+        if (BridgePreferences(this).load().logNotifications) {
+            NavNotificationLogger.log(this, raw, parsed)
+        }
+        if (parsed != null) {
+            activeNavNotificationKey = sbn.key
+            BridgeStateHolder.publishNavUpdate(parsed)
+        }
+    }
+
+    private fun describeIcon(icon: Icon?, fallbackPkg: String): String? {
+        if (icon == null) return null
+        return runCatching {
+            when (icon.type) {
+                Icon.TYPE_RESOURCE -> {
+                    val pkg = icon.resPackage.ifEmpty { fallbackPkg }
+                    val resId = icon.resId
+                    val resName = runCatching {
+                        packageManager.getResourcesForApplication(pkg).getResourceEntryName(resId)
+                    }.getOrNull()
+                    if (resName != null) "res:$resName(0x${Integer.toHexString(resId)})"
+                    else "res:0x${Integer.toHexString(resId)}"
+                }
+                Icon.TYPE_BITMAP, Icon.TYPE_ADAPTIVE_BITMAP -> "bitmap(type=${icon.type})"
+                else -> "type=${icon.type}"
+            }
+        }.getOrNull()
     }
 
     /**

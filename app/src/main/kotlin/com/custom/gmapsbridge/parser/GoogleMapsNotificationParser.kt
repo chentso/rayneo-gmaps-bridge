@@ -25,6 +25,36 @@ object GoogleMapsNotificationParser {
         RegexOption.IGNORE_CASE
     )
 
+    // Matches transit stop counts like "4 stops", "1 stop"
+    private val STOPS_REGEX = Regex(
+        """\b(\d+\s*stops?)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Matches transit board/depart/ride cues
+    private val TRANSIT_ACTION_REGEX = Regex(
+        """\b(board|get off|exit at|alight at|ride\s+\d+\s+stops?|transfer to|next stop|departs?|platform\s+\w+|take\s+(?:the\s+)?(?:bus|train|subway|metro|tram|light rail|streetcar))\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Matches transit exit / boarding / current / next stop names
+    private val EXIT_STOP_REGEX = Regex(
+        """\b(?:get off at|exit at|alight at)\s+([^·•|\n]+?)(?:\s*(?:·|•|\||$|\n))""",
+        RegexOption.IGNORE_CASE
+    )
+    private val BOARD_STOP_REGEX = Regex(
+        """\bboard(?:\s+[^·•|\n]+?)?\s+at\s+([^·•|\n]+?)(?:\s*(?:·|•|\||$|\n))""",
+        RegexOption.IGNORE_CASE
+    )
+    private val NEXT_STOP_REGEX = Regex(
+        """\b(?:next stop(?:\s*[:\-])?|approaching)\s+([^·•|\n]+?)(?:\s*(?:·|•|\||$|\n))""",
+        RegexOption.IGNORE_CASE
+    )
+    private val CURRENT_STOP_REGEX = Regex(
+        """\b(?:current stop(?:\s*[:\-])?|now at)\s+([^·•|\n]+?)(?:\s*(?:·|•|\||$|\n))""",
+        RegexOption.IGNORE_CASE
+    )
+
     private val NON_NAV_TITLES = listOf(
         "downloading",
         "offline map",
@@ -89,21 +119,45 @@ object GoogleMapsNotificationParser {
             return null
         }
 
-        // 5. Infer travel mode (DRIVING / CYCLING / WALKING)
+        // 5. Infer travel mode (DRIVING / CYCLING / WALKING / TRANSIT / UNKNOWN)
+        val combinedText = "$title $text $bigText"
         val travelMode = inferTravelMode(
-            combinedText = "$title $text $bigText",
+            combinedText = combinedText,
             remainingTime = remainingTime,
             remainingDistance = remainingDistance,
-            isCarMode = input.isCarMode
+            isCarMode = input.isCarMode,
+            maneuver = maneuver,
+            colorHex = input.colorHex
         )
+
+        // For transit legs without a physical turn distance, surface "4 stops" or "3 min" in the big distance slot
+        val effectiveDistance = if (distanceToTurn.isEmpty() && travelMode == TravelMode.TRANSIT) {
+            STOPS_REGEX.find(combinedText)?.groupValues?.get(1)?.trim()
+                ?: REMAINING_TIME_REGEX.find(title)?.value?.trim()
+                ?: REMAINING_TIME_REGEX.find(text)?.value?.trim()
+                ?: ""
+        } else {
+            distanceToTurn
+        }
+
+        // For transit legs, format exit/boarding stop and current/next stop cleanly when present
+        val (finalPrimary, finalSecondary) = if (travelMode == TravelMode.TRANSIT) {
+            formatTransitStops(
+                combinedLines = listOf(title, text, bigText).filter { it.isNotEmpty() }.joinToString("\n"),
+                fallbackPrimary = primaryText,
+                fallbackSecondary = secondaryText
+            )
+        } else {
+            primaryText to secondaryText
+        }
 
         return NavUpdatePayload(
             timestampMs = nowMs,
             active = true,
             maneuver = maneuver,
-            distanceToTurn = distanceToTurn,
-            primaryText = primaryText,
-            secondaryText = secondaryText,
+            distanceToTurn = effectiveDistance,
+            primaryText = finalPrimary,
+            secondaryText = finalSecondary,
             eta = eta,
             remainingTime = remainingTime,
             remainingDistance = remainingDistance,
@@ -112,19 +166,66 @@ object GoogleMapsNotificationParser {
         )
     }
 
+    private fun formatTransitStops(
+        combinedLines: String,
+        fallbackPrimary: String,
+        fallbackSecondary: String
+    ): Pair<String, String> {
+        val exitStop = EXIT_STOP_REGEX.find(combinedLines)?.groupValues?.get(1)?.trim()
+        val boardStop = if (exitStop == null) {
+            BOARD_STOP_REGEX.find(combinedLines)?.groupValues?.get(1)?.trim()
+        } else {
+            null
+        }
+        val currentStop = CURRENT_STOP_REGEX.find(combinedLines)?.groupValues?.get(1)?.trim()
+        val nextStop = NEXT_STOP_REGEX.find(combinedLines)?.groupValues?.get(1)?.trim()
+
+        val destLabel = when {
+            !exitStop.isNullOrEmpty() -> "Exit: $exitStop"
+            !boardStop.isNullOrEmpty() -> "Board: $boardStop"
+            else -> null
+        }
+        val liveStopLabel = when {
+            !currentStop.isNullOrEmpty() -> "Now: $currentStop"
+            !nextStop.isNullOrEmpty() -> "Next: $nextStop"
+            else -> null
+        }
+
+        return when {
+            destLabel != null && liveStopLabel != null -> destLabel to liveStopLabel
+            destLabel != null -> destLabel to (fallbackSecondary.ifEmpty { fallbackPrimary }.takeIf { it != destLabel }.orEmpty())
+            liveStopLabel != null -> fallbackPrimary to liveStopLabel
+            else -> fallbackPrimary to fallbackSecondary
+        }
+    }
+
     fun inferTravelMode(
         combinedText: String,
         remainingTime: String,
         remainingDistance: String,
-        isCarMode: Boolean
+        isCarMode: Boolean,
+        maneuver: ManeuverType = ManeuverType.UNKNOWN,
+        colorHex: String? = null
     ): TravelMode {
         if (isCarMode) return TravelMode.DRIVING
+
+        if (maneuver == ManeuverType.TRANSIT_WALK) {
+            return TravelMode.WALKING
+        }
+
+        if (maneuver == ManeuverType.TRANSIT_BUS || maneuver == ManeuverType.TRANSIT_TRAIN) {
+            return TravelMode.TRANSIT
+        }
 
         val s = combinedText.lowercase()
         val hasWalkCue = s.contains("walk ") || s.contains("crosswalk") || s.contains("stairs") ||
             s.contains("pedestrian") || s.contains("footbridge") || s.contains("sidewalk") ||
             s.contains("footpath")
         if (hasWalkCue) return TravelMode.WALKING
+
+        if (TRANSIT_ACTION_REGEX.containsMatchIn(s) || colorHex.equals("#FF2D90A0", ignoreCase = true)) {
+            return TravelMode.TRANSIT
+        }
 
         val hasCycleCue = s.contains("bike ") || s.contains("bicycle") || s.contains("cycle ") ||
             s.contains("bike lane") || s.contains("bike path") || s.contains("cycling")
@@ -141,7 +242,7 @@ object GoogleMapsNotificationParser {
             if (paceMph >= 18.0) return TravelMode.DRIVING
         }
 
-        return TravelMode.DRIVING
+        return TravelMode.UNKNOWN
     }
 
     private fun estimateTripPaceMph(remainingDistance: String, remainingTime: String): Double? {
@@ -179,6 +280,15 @@ object GoogleMapsNotificationParser {
         // Ferry
         if (s.contains("ferry")) {
             return ManeuverType.FERRY
+        }
+
+        // Public transit (bus / train / subway / light rail / transfer)
+        // Skip if this is clearly a walking leg to/from a stop (e.g. "Walk 3 min to Bus 550" or "Turn left toward Platform 2")
+        val isWalkingTurnLeg = s.contains("walk ") || s.contains("turn left") || s.contains("turn right") ||
+            s.contains("head ") || s.contains("crosswalk")
+        if (!isWalkingTurnLeg && TRANSIT_ACTION_REGEX.containsMatchIn(s)) {
+            val isBus = Regex("""\b(bus|coach|shuttle)\b""").containsMatchIn(s)
+            return if (isBus) ManeuverType.TRANSIT_BUS else ManeuverType.TRANSIT_TRAIN
         }
 
         // Roundabout / traffic circle
@@ -236,6 +346,11 @@ object GoogleMapsNotificationParser {
             return ManeuverType.STRAIGHT
         }
 
+        // Walking overview leg (e.g. "Walk 28 min (1.9 km)" during a transit commute)
+        if (Regex("""\bwalk(?:ing)?\b""").containsMatchIn(s)) {
+            return ManeuverType.TRANSIT_WALK
+        }
+
         return ManeuverType.UNKNOWN
     }
 
@@ -268,6 +383,8 @@ object GoogleMapsNotificationParser {
         //   bigText = "NE 8th St\nKeep right at the fork"
         val titleRemainder = if (distanceFromTitle != null) {
             title.replace(DISTANCE_REGEX, "")
+                .replace(Regex("""\(\s*\)"""), "")
+                .replace(Regex("""\s{2,}"""), " ")
                 .trim(' ', '·', '-', '•', ',', ':')
         } else {
             title

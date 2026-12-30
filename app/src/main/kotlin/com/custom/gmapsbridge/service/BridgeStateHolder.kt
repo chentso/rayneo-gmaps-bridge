@@ -106,7 +106,8 @@ object BridgeStateHolder {
     private fun notifyGpsDemand() {
         val current = _state.value
         val activeMaps = current.latestEvent is NavEvent.Update &&
-            current.latestEvent.payload.source == "google_maps"
+            current.latestEvent.payload.source == "google_maps" &&
+            current.latestEvent.payload.travelMode != TravelMode.TRANSIT
         val needGps = current.serverRunning && current.connectedClients > 0 && activeMaps
         gpsDemandListener?.invoke(needGps)
     }
@@ -150,6 +151,9 @@ object BridgeStateHolder {
         _state.value = _state.value.copy(latestRaw = raw)
     }
 
+    @Volatile
+    private var inferredModeFromSpeed: TravelMode = TravelMode.UNKNOWN
+
     fun onLiveSpeedUpdated(
         currentSpeed: Int?,
         speedLimit: Int?,
@@ -158,13 +162,32 @@ object BridgeStateHolder {
         liveSpeedValue = currentSpeed
         liveSpeedLimitValue = if (prefShowSpeedLimit) speedLimit else null
         liveSpeedUnit = speedUnit
+        val speedMph = if (currentSpeed != null) {
+            if (speedUnit.lowercase().contains("km")) (currentSpeed * 0.621371).toInt() else currentSpeed
+        } else {
+            null
+        }
+        if (speedMph != null) {
+            inferredModeFromSpeed = when {
+                speedMph >= 18 -> TravelMode.DRIVING
+                speedMph in 8..16 -> if (inferredModeFromSpeed == TravelMode.DRIVING) TravelMode.DRIVING else TravelMode.CYCLING
+                speedMph in 2..5 -> if (inferredModeFromSpeed == TravelMode.UNKNOWN) TravelMode.WALKING else inferredModeFromSpeed
+                else -> inferredModeFromSpeed
+            }
+        }
         val current = _state.value.latestEvent
         if (current is NavEvent.Update && current.payload.source == "google_maps") {
+            val resolvedMode = if (current.payload.travelMode == TravelMode.UNKNOWN) {
+                inferredModeFromSpeed
+            } else {
+                current.payload.travelMode
+            }
             val updated = current.payload.copy(
                 timestampMs = System.currentTimeMillis(),
                 currentSpeed = currentSpeed,
                 speedLimit = liveSpeedLimitValue,
                 speedUnit = speedUnit,
+                travelMode = resolvedMode,
                 speedLimitEnabled = prefShowSpeedLimit,
                 speedLimitAlertEnabled = prefSpeedLimitAlertEnabled,
                 speedLimitMargin = prefSpeedLimitMargin
@@ -174,9 +197,20 @@ object BridgeStateHolder {
     }
 
     fun publishNavUpdate(payload: NavUpdatePayload, bypassDedup: Boolean = false) {
+        val resolvedMode = if (payload.source == "google_maps" && payload.travelMode == TravelMode.UNKNOWN) {
+            inferredModeFromSpeed
+        } else {
+            payload.travelMode
+        }
         val enriched = when {
+            resolvedMode == TravelMode.TRANSIT -> payload.copy(
+                travelMode = resolvedMode,
+                currentSpeed = null,
+                speedLimit = null
+            )
             payload.source == "google_maps" &&
                 payload.currentSpeed == null && payload.speedLimit == null -> payload.copy(
+                travelMode = resolvedMode,
                 currentSpeed = liveSpeedValue,
                 speedLimit = if (prefShowSpeedLimit) liveSpeedLimitValue else null,
                 speedUnit = liveSpeedUnit,
@@ -184,7 +218,7 @@ object BridgeStateHolder {
                 speedLimitAlertEnabled = prefSpeedLimitAlertEnabled,
                 speedLimitMargin = prefSpeedLimitMargin
             )
-            else -> payload
+            else -> payload.copy(travelMode = resolvedMode)
         }
         if (!bypassDedup && !deduplicator.shouldEmitUpdate(enriched)) {
             return
@@ -196,6 +230,7 @@ object BridgeStateHolder {
     }
 
     fun publishNavIdle(reason: String = "notification_cleared", bypassDedup: Boolean = false) {
+        inferredModeFromSpeed = TravelMode.UNKNOWN
         if (!bypassDedup && !deduplicator.shouldEmitIdle()) {
             return
         }

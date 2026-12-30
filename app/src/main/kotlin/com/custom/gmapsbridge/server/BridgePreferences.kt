@@ -20,7 +20,8 @@ data class BridgeSettings(
     val showSpeedLimit: Boolean = false,
     val speedLimitAlertEnabled: Boolean = true,
     val speedLimitMargin: Int = 5,
-    val setupCompleted: Boolean = false
+    val setupCompleted: Boolean = false,
+    val logNotifications: Boolean = false
 ) {
     val bindHost: String get() = if (bindAllInterfaces) "0.0.0.0" else "127.0.0.1"
     val displayHost: String get() = if (bindAllInterfaces) "0.0.0.0" else "127.0.0.1"
@@ -51,12 +52,18 @@ class BridgePreferences(context: Context) {
             showSpeedLimit = prefs.getBoolean(KEY_SHOW_SPEED_LIMIT, false),
             speedLimitAlertEnabled = prefs.getBoolean(KEY_SPEED_LIMIT_ALERT, true),
             speedLimitMargin = prefs.getInt(KEY_SPEED_LIMIT_MARGIN, 5).coerceIn(0, 25),
-            setupCompleted = prefs.getBoolean(KEY_SETUP_COMPLETED, false)
+            setupCompleted = prefs.getBoolean(KEY_SETUP_COMPLETED, false),
+            logNotifications = prefs.getBoolean(KEY_LOG_NOTIFICATIONS, false)
         )
     }
 
     fun saveSetupCompleted(completed: Boolean): BridgeSettings {
         prefs.edit().putBoolean(KEY_SETUP_COMPLETED, completed).apply()
+        return load()
+    }
+
+    fun saveLogNotifications(enabled: Boolean): BridgeSettings {
+        prefs.edit().putBoolean(KEY_LOG_NOTIFICATIONS, enabled).apply()
         return load()
     }
 
@@ -124,6 +131,7 @@ class BridgePreferences(context: Context) {
         private const val KEY_SPEED_LIMIT_ALERT = "speed_limit_alert_enabled"
         private const val KEY_SPEED_LIMIT_MARGIN = "speed_limit_margin"
         private const val KEY_SETUP_COMPLETED = "setup_completed"
+        private const val KEY_LOG_NOTIFICATIONS = "log_notifications"
 
         fun generateToken(): String {
             val bytes = ByteArray(16)

@@ -53,8 +53,10 @@ class BridgeForegroundService : Service() {
             } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             }
+            isLocationForegroundActive = hasLocationPerm
             startForeground(NOTIFICATION_ID, notification, fgType)
         } else {
+            isLocationForegroundActive = true
             startForeground(NOTIFICATION_ID, notification)
         }
 
@@ -125,9 +127,10 @@ class BridgeForegroundService : Service() {
     }
 
     private fun stopServer() {
+        isLocationForegroundActive = false
         BridgeStateHolder.setGpsDemandListener(null)
         BridgeStateHolder.setHudPreferencesListener(null)
-        speedLimitProvider?.stop()
+        speedLimitProvider?.shutdown()
         speedLimitProvider = null
         wsServer?.stop()
         wsServer = null
@@ -174,6 +177,10 @@ class BridgeForegroundService : Service() {
         const val ACTION_STOP = "com.custom.gmapsbridge.action.STOP"
         private const val CHANNEL_ID = "rayneo_nav_bridge_channel"
         private const val NOTIFICATION_ID = 18765
+
+        @Volatile
+        var isLocationForegroundActive: Boolean = false
+            private set
 
         fun start(context: Context) {
             val intent = Intent(context, BridgeForegroundService::class.java).apply {

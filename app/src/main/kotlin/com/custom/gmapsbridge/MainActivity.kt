@@ -86,6 +86,7 @@ import com.custom.gmapsbridge.service.BridgeForegroundService
 import com.custom.gmapsbridge.service.BridgeRuntimeState
 import com.custom.gmapsbridge.service.BridgeStateHolder
 import com.custom.gmapsbridge.service.MapsNotificationListenerService
+import com.custom.gmapsbridge.service.NavNotificationLogger
 
 class MainActivity : ComponentActivity() {
 
@@ -223,6 +224,9 @@ class MainActivity : ComponentActivity() {
                             settings = prefs.saveServiceEnabled(true)
                             BridgeForegroundService.start(this)
                         }
+                    },
+                    onToggleLogNotifications = { enabled ->
+                        settings = prefs.saveLogNotifications(enabled)
                     }
                 )
             }
@@ -232,6 +236,16 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         refreshTick.value++
+        val hasLocation = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        if (hasLocation &&
+            BridgeStateHolder.state.value.serverRunning &&
+            !BridgeForegroundService.isLocationForegroundActive
+        ) {
+            BridgeForegroundService.start(this)
+        }
     }
 
     @SuppressLint("BatteryLife")
@@ -297,7 +311,8 @@ private fun BridgeDashboardScreen(
     onToggleShowSpeedLimit: (Boolean) -> Unit,
     onToggleSpeedLimitAlert: (Boolean) -> Unit,
     onSelectSpeedLimitMargin: (Int) -> Unit,
-    onCompleteSetupWizard: () -> Unit
+    onCompleteSetupWizard: () -> Unit,
+    onToggleLogNotifications: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
     var portField by remember(settings.port) { mutableStateOf(settings.port.toString()) }
@@ -935,6 +950,116 @@ private fun BridgeDashboardScreen(
             }
             } else {
             // Test & Simulator Page (opened from top-right ☰ menu)
+            var logRefreshTick by remember { mutableStateOf(0) }
+            val logCount = remember(logRefreshTick, runtime.latestRaw) {
+                NavNotificationLogger.entryCount(context)
+            }
+            val recentLogs = remember(logRefreshTick, runtime.latestRaw) {
+                NavNotificationLogger.readRecentLines(context, limit = 8)
+            }
+
+            SectionCard(title = "Navigation Notification Logger") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Log Google Maps Texts", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = Color(0xFFEAF7EF))
+                        Text(
+                            text = if (settings.logNotifications) {
+                                "Recording locally • $logCount unique event(s)"
+                            } else {
+                                "Off • Enable to record real commutes for parser fixes ($logCount saved)"
+                            },
+                            fontSize = 12.sp,
+                            color = Color(0xFF8AA396)
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(
+                        checked = settings.logNotifications,
+                        onCheckedChange = onToggleLogNotifications,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color(0xFF061A0C),
+                            checkedTrackColor = Color(0xFF44FF66),
+                            uncheckedThumbColor = Color(0xFF8AA396),
+                            uncheckedTrackColor = Color(0xFF1D2923)
+                        )
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val data = NavNotificationLogger.readAll(context)
+                            if (data.isBlank()) {
+                                Toast.makeText(context, "No logged notifications yet", Toast.LENGTH_SHORT).show()
+                            } else {
+                                copyToClipboard(context, "GMaps Nav Log", data)
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                    ) {
+                        Text("Copy Log", fontSize = 12.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val data = NavNotificationLogger.readAll(context)
+                            if (data.isBlank()) {
+                                Toast.makeText(context, "No logged notifications yet", Toast.LENGTH_SHORT).show()
+                            } else {
+                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_SUBJECT, "GMaps Nav HUD Notification Log")
+                                    putExtra(Intent.EXTRA_TEXT, data)
+                                }
+                                context.startActivity(Intent.createChooser(sendIntent, "Share Navigation Log"))
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                    ) {
+                        Text("Share", fontSize = 12.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            NavNotificationLogger.clear(context)
+                            logRefreshTick++
+                            Toast.makeText(context, "Log cleared", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                    ) {
+                        Text("Clear", fontSize = 12.sp, maxLines = 1)
+                    }
+                }
+
+                if (recentLogs.isNotEmpty()) {
+                    HorizontalDivider(color = Color(0xFF192620))
+                    Text("Recent Captured Events (newest first):", fontSize = 11.sp, color = Color(0xFF8AA396))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF070B09))
+                            .border(1.dp, Color(0xFF192620), RoundedCornerShape(10.dp))
+                            .padding(10.dp)
+                    ) {
+                        Text(
+                            text = recentLogs.joinToString("\n\n"),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            color = Color(0xFFB5C7BE)
+                        )
+                    }
+                }
+            }
+
             SectionCard(title = "Desk Simulator (No Car Needed)") {
                 runtime.latestRaw?.let { raw ->
                     Text("Last Raw Maps Notification:", fontSize = 11.sp, color = Color(0xFF8AA396))
@@ -1140,6 +1265,30 @@ private fun BridgeDashboardScreen(
                             eta = "11:44 PM",
                             currentSpeed = 13,
                             travelMode = TravelMode.CYCLING
+                        )
+                    }
+                    SimButton("Transit Bus") {
+                        BridgeStateHolder.simulateTurn(
+                            maneuver = ManeuverType.TRANSIT_BUS,
+                            distanceToTurn = "4 stops",
+                            primaryText = "Exit: Bellevue TC",
+                            secondaryText = "Next: Mercer Island P&R",
+                            remainingTime = "18 min",
+                            remainingDistance = "5.4 mi",
+                            eta = "11:46 PM",
+                            travelMode = TravelMode.TRANSIT
+                        )
+                    }
+                    SimButton("Transit Train") {
+                        BridgeStateHolder.simulateTurn(
+                            maneuver = ManeuverType.TRANSIT_TRAIN,
+                            distanceToTurn = "3 stops",
+                            primaryText = "Exit: Westlake Station",
+                            secondaryText = "Now: Capitol Hill Station",
+                            remainingTime = "12 min",
+                            remainingDistance = "3.8 mi",
+                            eta = "11:50 PM",
+                            travelMode = TravelMode.TRANSIT
                         )
                     }
                     SimButton("Metric 300 m") {

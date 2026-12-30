@@ -153,6 +153,50 @@ class GoogleMapsNotificationParserTest {
     }
 
     @Test
+    fun `parses transit bus and train legs with stop counts and transit mode`() {
+        val bus = GoogleMapsNotificationParser.parse(
+            mapsNotif(
+                title = "Board Bus 550 · 4 min",
+                text = "Ride 4 stops toward Bellevue",
+                subText = "18 min · 5.4 mi · 11:46 PM"
+            )
+        )
+        assertNotNull(bus)
+        assertEquals(ManeuverType.TRANSIT_BUS, bus!!.maneuver)
+        assertEquals(TravelMode.TRANSIT, bus.travelMode)
+        assertEquals("4 stops", bus.distanceToTurn)
+
+        val train = GoogleMapsNotificationParser.parse(
+            mapsNotif(
+                title = "Board 1 Line · 3 min",
+                text = "Next stop: Capitol Hill Station",
+                bigText = "Next stop: Capitol Hill Station\nGet off at Westlake Station",
+                subText = "22 min · 7.8 mi · 11:50 PM"
+            )
+        )
+        assertNotNull(train)
+        assertEquals(ManeuverType.TRANSIT_TRAIN, train!!.maneuver)
+        assertEquals(TravelMode.TRANSIT, train.travelMode)
+        assertEquals("3 min", train.distanceToTurn)
+        assertEquals("Exit: Westlake Station", train.primaryText)
+        assertEquals("Next: Capitol Hill Station", train.secondaryText)
+
+        // Real Google Maps transit walking leg ("Walk 28 min (1.9 km)" + "Departs 4:48 AM")
+        val walkLeg = GoogleMapsNotificationParser.parse(
+            mapsNotif(
+                title = "Walk 28 min (1.9 km)",
+                text = "132nd St SE & Seattle Hill Rd · Departs 4:48 AM",
+                subText = "Arrive 6:07 AM"
+            )
+        )
+        assertNotNull(walkLeg)
+        assertEquals(ManeuverType.TRANSIT_WALK, walkLeg!!.maneuver)
+        assertEquals(TravelMode.WALKING, walkLeg.travelMode)
+        assertEquals("1.9 km", walkLeg.distanceToTurn)
+        assertEquals("Walk 28 min", walkLeg.secondaryText)
+    }
+
+    @Test
     fun `ignores non-maps packages malformed and non-navigation notifications`() {
         val wrongPkg = GoogleMapsNotificationParser.parse(
             RawNotificationInput(packageName = "com.example.other", title = "300 ft", text = "Turn left")
@@ -229,5 +273,21 @@ class GoogleMapsNotificationParserTest {
             )
         )!!
         assertEquals(TravelMode.DRIVING, carMode.travelMode)
+    }
+
+    @Test
+    fun `parses transit exit at stop without misclassifying as highway exit`() {
+        val transitExit = GoogleMapsNotificationParser.parse(
+            mapsNotif(
+                title = "Exit at Bellevue TC",
+                text = "Next stop: Mercer Island P&R · 4 stops",
+                subText = "18 min · 5.4 mi · 11:46 PM"
+            )
+        )!!
+        assertEquals(TravelMode.TRANSIT, transitExit.travelMode)
+        assertEquals(ManeuverType.TRANSIT_TRAIN, transitExit.maneuver)
+        assertEquals("4 stops", transitExit.distanceToTurn)
+        assertEquals("Exit: Bellevue TC", transitExit.primaryText)
+        assertEquals("Next: Mercer Island P&R", transitExit.secondaryText)
     }
 }

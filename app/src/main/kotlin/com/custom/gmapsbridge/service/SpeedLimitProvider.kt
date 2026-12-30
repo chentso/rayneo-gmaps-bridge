@@ -217,6 +217,11 @@ class SpeedLimitProvider(
         lastFixTimeMs = 0L
     }
 
+    fun shutdown() {
+        stop()
+        executor.shutdownNow()
+    }
+
     override fun onLocationChanged(location: Location) {
         if (!running) return
         val now = System.currentTimeMillis()

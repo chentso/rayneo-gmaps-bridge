@@ -20,6 +20,9 @@ enum class ManeuverType {
     EXIT_LEFT,
     EXIT_RIGHT,
     FERRY,
+    TRANSIT_WALK,
+    TRANSIT_BUS,
+    TRANSIT_TRAIN,
     ARRIVE,
     UNKNOWN
 }
@@ -28,7 +31,9 @@ enum class ManeuverType {
 enum class TravelMode {
     DRIVING,
     CYCLING,
-    WALKING
+    WALKING,
+    TRANSIT,
+    UNKNOWN
 }
 
 data class RawNotificationInput(
@@ -40,7 +45,11 @@ data class RawNotificationInput(
     val category: String? = null,
     val isOngoing: Boolean = true,
     val iconHint: ManeuverType? = null,
-    val isCarMode: Boolean = false
+    val isCarMode: Boolean = false,
+    val colorHex: String? = null,
+    val channelId: String? = null,
+    val smallIconInfo: String? = null,
+    val trackerIconInfo: String? = null
 )
 
 @Serializable
