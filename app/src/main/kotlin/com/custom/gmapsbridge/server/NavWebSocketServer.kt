@@ -2,6 +2,7 @@ package com.custom.gmapsbridge.server
 
 import com.custom.gmapsbridge.parser.AuthErrorPayload
 import com.custom.gmapsbridge.parser.HealthPayload
+import com.custom.gmapsbridge.parser.HelloAckPayload
 import com.custom.gmapsbridge.parser.NavEvent
 import com.custom.gmapsbridge.parser.NavIdlePayload
 import com.custom.gmapsbridge.parser.NavJson
@@ -40,8 +41,10 @@ class NavWebSocketServer(
     private val bindHost: String,
     private val port: Int,
     private val authToken: String,
+    private val bridgeVersion: String = "1.0.0",
     private val sslContext: SSLContext? = null,
-    private val onClientCountChanged: (Int) -> Unit = {}
+    private val onClientCountChanged: (Int) -> Unit = {},
+    private val onClientMetaChanged: (clientVersion: String?, clientProtocol: Int?) -> Unit = { _, _ -> }
 ) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
@@ -79,6 +82,7 @@ class NavWebSocketServer(
         clients.forEach { it.closeQuietly() }
         clients.clear()
         onClientCountChanged(0)
+        onClientMetaChanged(null, null)
         executor?.shutdownNow()
         executor = null
     }
@@ -237,9 +241,20 @@ class NavWebSocketServer(
                 if (authToken.isEmpty() || suppliedToken == authToken) {
                     val wasAuth = session.authenticated
                     session.authenticated = true
+                    session.clientVersion = obj["clientVersion"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    session.clientProtocol = obj["protocolVersion"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 1
                     if (!wasAuth) {
                         notifyClientCount()
+                    } else {
+                        notifyClientMeta()
                     }
+                    val ack = NavJson.encodeToString(
+                        HelloAckPayload(
+                            bridgeVersion = bridgeVersion,
+                            timestampMs = System.currentTimeMillis()
+                        )
+                    )
+                    session.sendText(ack)
                     session.sendText(latestEvent.toJson())
                 } else {
                     val err = NavJson.encodeToString(AuthErrorPayload(message = "Invalid token"))
@@ -263,6 +278,13 @@ class NavWebSocketServer(
 
     private fun notifyClientCount() {
         onClientCountChanged(connectedClientCount)
+        notifyClientMeta()
+    }
+
+    private fun notifyClientMeta() {
+        val active = clients.firstOrNull { it.authenticated && it.clientVersion != null }
+            ?: clients.firstOrNull { it.authenticated }
+        onClientMetaChanged(active?.clientVersion, active?.clientProtocol)
     }
 
     private fun writeHttpResponse(output: OutputStream, status: Int, reason: String, jsonBody: String) {
@@ -367,7 +389,9 @@ class NavWebSocketServer(
     private class WsClientSession(
         private val socket: Socket,
         private val output: OutputStream,
-        @Volatile var authenticated: Boolean
+        @Volatile var authenticated: Boolean,
+        @Volatile var clientVersion: String? = null,
+        @Volatile var clientProtocol: Int? = null
     ) {
         private val writeLock = Any()
 

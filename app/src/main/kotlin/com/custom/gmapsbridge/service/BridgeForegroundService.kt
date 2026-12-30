@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.custom.gmapsbridge.BuildConfig
 import com.custom.gmapsbridge.MainActivity
 import com.custom.gmapsbridge.R
 import com.custom.gmapsbridge.server.BridgePreferences
@@ -85,10 +86,14 @@ class BridgeForegroundService : Service() {
                 bindHost = settings.bindHost,
                 port = settings.port,
                 authToken = settings.authToken,
+                bridgeVersion = BuildConfig.VERSION_NAME,
                 sslContext = tlsMaterial?.sslContext,
                 onClientCountChanged = { count ->
                     BridgeStateHolder.updateClientCount(count)
                     updateNotification(currentEndpoint, count)
+                },
+                onClientMetaChanged = { clientVer, clientProto ->
+                    BridgeStateHolder.updateClientMeta(clientVer, clientProto)
                 }
             )
             server.start()

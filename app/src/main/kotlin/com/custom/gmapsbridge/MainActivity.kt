@@ -523,7 +523,12 @@ private fun BridgeDashboardScreen(
                     ) {
                         MetricTile(
                             label = "Glasses",
-                            value = if (runtime.connectedClients > 0) "${runtime.connectedClients} Active" else "Standby",
+                            value = if (runtime.connectedClients > 0) {
+                                val ver = runtime.connectedClientVersion
+                                if (!ver.isNullOrBlank()) "v$ver" else "${runtime.connectedClients} Active"
+                            } else {
+                                "Standby"
+                            },
                             highlight = runtime.connectedClients > 0
                         )
                         MetricTile(

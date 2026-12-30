@@ -106,6 +106,20 @@ data class NavIdlePayload(
 )
 
 @Serializable
+data class HelloAckPayload(
+    val type: String = "hello_ack",
+    val bridgeVersion: String,
+    val protocolVersion: Int = PROTOCOL_VERSION,
+    val minClientProtocol: Int = MIN_CLIENT_PROTOCOL,
+    val timestampMs: Long
+) {
+    companion object {
+        const val PROTOCOL_VERSION = 2
+        const val MIN_CLIENT_PROTOCOL = 1
+    }
+}
+
+@Serializable
 data class PongPayload(
     val type: String = "pong",
     val timestampMs: Long

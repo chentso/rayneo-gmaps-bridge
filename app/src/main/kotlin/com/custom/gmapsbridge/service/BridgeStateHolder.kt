@@ -19,6 +19,8 @@ data class BridgeRuntimeState(
     val endpointUrl: String = "ws://127.0.0.1:18765/nav",
     val tlsFingerprint: String? = null,
     val connectedClients: Int = 0,
+    val connectedClientVersion: String? = null,
+    val connectedClientProtocol: Int? = null,
     val listenerConnected: Boolean = false,
     val latestRaw: RawNotificationInput? = null,
     val latestEvent: NavEvent = NavEvent.Idle(
@@ -134,13 +136,22 @@ object BridgeStateHolder {
         _state.value = _state.value.copy(
             serverRunning = false,
             serverError = error,
-            connectedClients = 0
+            connectedClients = 0,
+            connectedClientVersion = null,
+            connectedClientProtocol = null
         )
     }
 
     fun updateClientCount(count: Int) {
         _state.value = _state.value.copy(connectedClients = count)
         notifyGpsDemand()
+    }
+
+    fun updateClientMeta(clientVersion: String?, clientProtocol: Int?) {
+        _state.value = _state.value.copy(
+            connectedClientVersion = clientVersion,
+            connectedClientProtocol = clientProtocol
+        )
     }
 
     fun setListenerConnected(connected: Boolean) {
