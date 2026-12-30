@@ -11,6 +11,7 @@ import android.os.Looper
 import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
 import com.custom.gmapsbridge.server.SpeedUnitMode
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -127,6 +128,8 @@ class SpeedLimitProvider(
     private val telephonyManager = context.getSystemService(TelephonyManager::class.java)
     private val executor = Executors.newSingleThreadExecutor()
     private val speedSmoother = SpeedSmoother()
+    private val osmCache = OsmRoadCache(File(context.applicationContext.filesDir, OsmRoadCache.CACHE_FILE_NAME))
+    private var lastCacheCellKey: String? = null
 
     @Volatile
     private var running = false
@@ -254,6 +257,7 @@ class SpeedLimitProvider(
         lastSpeedEmitTimeMs = 0L
         lastFixLocation = null
         lastFixTimeMs = 0L
+        lastCacheCellKey = null
     }
 
     fun shutdown() {
@@ -317,6 +321,31 @@ class SpeedLimitProvider(
 
         if (!showSpeedLimit) return
 
+        val lat = location.latitude
+        val lon = location.longitude
+        val tightAccuracy = accuracy != null && accuracy <= TIGHT_ROAD_CLASS_ACCURACY_M
+        val cellKey = OsmRoadCache.cellKey(lat, lon)
+
+        // 1. Instant local 7-day cache check whenever entering a new ~55m cell (zero network traffic)
+        if (cellKey != lastCacheCellKey) {
+            val cached = osmCache.get(lat, lon, now)
+            if (cached != null) {
+                lastCacheCellKey = cellKey
+                lastQueryLocation = Location(location)
+                val ctx = cached.toRoadContext(useMetric)
+                val limitChanged = ctx.speedLimit != null && ctx.speedLimit != lastSpeedLimit
+                if (limitChanged) {
+                    lastSpeedLimit = ctx.speedLimit
+                }
+                val reportedClass = if (tightAccuracy) ctx.roadClass else OsmRoadClass.NONE
+                if (limitChanged || reportedClass != OsmRoadClass.NONE) {
+                    onSpeedUpdated(lastEmittedSpeed, lastSpeedLimit, lastSpeedUnit, reportedClass)
+                }
+                return
+            }
+        }
+
+        // 2. Cache miss -> query Overpass subject to movement & 30s cooldown
         val movingEnough = lastQueryLocation == null || speedMphForThresholds >= MIN_QUERY_SPEED_MPH
         val prevLoc = lastQueryLocation
         val movedEnough = prevLoc == null || location.distanceTo(prevLoc) >= MIN_QUERY_DISTANCE_M
@@ -325,17 +354,26 @@ class SpeedLimitProvider(
         if (movingEnough && movedEnough && cooledDown) {
             lastQueryTimeMs = now
             lastQueryLocation = Location(location)
-            val lat = location.latitude
-            val lon = location.longitude
-            val tightAccuracy = accuracy != null && accuracy <= TIGHT_ROAD_CLASS_ACCURACY_M
+            lastCacheCellKey = cellKey
             executor.execute {
-                val ctx = fetchOsmRoadContext(lat, lon, useMetric)
-                if (running && showSpeedLimit && ctx != null) {
-                    val limitChanged = ctx.speedLimit != null && ctx.speedLimit != lastSpeedLimit
+                val rawBody = fetchOsmRoadBody(lat, lon) ?: return@execute
+                val ctxMph = OsmMaxSpeedParser.parseRoadContext(rawBody, useMetric = false)
+                val limitKmh = OsmMaxSpeedParser.parseOverpassJson(rawBody, useMetric = true)
+                osmCache.put(
+                    lat = lat,
+                    lon = lon,
+                    speedLimitMph = ctxMph.speedLimit,
+                    speedLimitKmh = limitKmh,
+                    roadClass = ctxMph.roadClass,
+                    nowMs = System.currentTimeMillis()
+                )
+                val resolvedLimit = if (useMetric) limitKmh else ctxMph.speedLimit
+                if (running && showSpeedLimit) {
+                    val limitChanged = resolvedLimit != null && resolvedLimit != lastSpeedLimit
                     if (limitChanged) {
-                        lastSpeedLimit = ctx.speedLimit
+                        lastSpeedLimit = resolvedLimit
                     }
-                    val reportedClass = if (tightAccuracy) ctx.roadClass else OsmRoadClass.NONE
+                    val reportedClass = if (tightAccuracy) ctxMph.roadClass else OsmRoadClass.NONE
                     if (limitChanged || reportedClass != OsmRoadClass.NONE) {
                         onSpeedUpdated(lastEmittedSpeed, lastSpeedLimit, lastSpeedUnit, reportedClass)
                     }
@@ -369,7 +407,7 @@ class SpeedLimitProvider(
         return (nowMs - lastSpeedEmitTimeMs) >= SPEED_EMIT_MIN_INTERVAL_MS
     }
 
-    private fun fetchOsmRoadContext(lat: Double, lon: Double, useMetric: Boolean): OsmRoadContext? {
+    private fun fetchOsmRoadBody(lat: Double, lon: Double): String? {
         return runCatching {
             val query = "[out:json][timeout:6];way(around:25,$lat,$lon)[\"highway\"];out tags;"
             val encoded = URLEncoder.encode(query, StandardCharsets.UTF_8.name())
@@ -380,8 +418,7 @@ class SpeedLimitProvider(
             conn.setRequestProperty("User-Agent", "RayNeoGMapsNavHUD/1.0")
             try {
                 if (conn.responseCode != 200) return null
-                val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-                OsmMaxSpeedParser.parseRoadContext(body, useMetric)
+                conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
             } finally {
                 conn.disconnect()
             }
