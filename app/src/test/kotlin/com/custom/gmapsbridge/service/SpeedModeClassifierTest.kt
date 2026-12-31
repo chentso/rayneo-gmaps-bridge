@@ -140,4 +140,44 @@ class SpeedModeClassifierTest {
         assertEquals(TravelMode.UNKNOWN, classifier.recordOsmRoadClass(OsmRoadClass.CAR_ONLY, 45.0))
         assertEquals(TravelMode.DRIVING, classifier.recordOsmRoadClass(OsmRoadClass.CAR_ONLY, 45.0))
     }
+
+    @Test
+    fun `smoother ramps smoothly from 0 mph to city speed and rejects invalid speeds`() {
+        val smoother = SpeedSmoother()
+        assertNull(smoother.addSample(-1.0, 5f, 1_000L))
+        assertNull(smoother.addSample(Double.NaN, 5f, 2_000L))
+        assertNull(smoother.addSample(80.0, 5f, 3_000L)) // > 145 mph
+
+        // Start stopped (0 m/s), then accelerate to 13.4 m/s (30 mph) — 2nd moving fix ramps up cleanly
+        smoother.addSample(0.0, 6f, 4_000L)
+        smoother.addSample(0.0, 6f, 5_000L)
+        smoother.addSample(13.4, 6f, 6_000L)
+        val ramped = smoother.addSample(13.4, 6f, 7_000L)!!
+        assertTrue("Expected ramp-up from 0 to not stall, got $ramped", ramped > 4.0)
+    }
+
+    @Test
+    fun `fast highway speed confirms driving in 10s and upgrades cycling to driving`() {
+        val classifier = SpeedModeClassifier()
+        var t = 0L
+        // 10s of >= 28 mph confirms DRIVING quickly
+        for (i in 0 until 6) {
+            t += 2_000L
+            classifier.recordSpeedMph(45.0, t)
+        }
+        assertEquals(TravelMode.DRIVING, classifier.getCurrentMode())
+
+        // Cycling on multi-use pedestrian path at 10 mph classifies as CYCLING
+        classifier.reset()
+        classifier.recordOsmRoadClass(OsmRoadClass.PEDESTRIAN_ONLY, 10.0)
+        assertEquals(TravelMode.CYCLING, classifier.recordOsmRoadClass(OsmRoadClass.PEDESTRIAN_ONLY, 10.0))
+
+        // Accelerating to 32 mph for 10s upgrades CYCLING -> DRIVING
+        t = 0L
+        for (i in 0 until 6) {
+            t += 2_000L
+            classifier.recordSpeedMph(32.0, t)
+        }
+        assertEquals(TravelMode.DRIVING, classifier.getCurrentMode())
+    }
 }
