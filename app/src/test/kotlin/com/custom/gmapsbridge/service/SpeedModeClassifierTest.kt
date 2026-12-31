@@ -11,8 +11,8 @@ class SpeedModeClassifierTest {
     @Test
     fun `smoother rejects poor accuracy and single-fix GPS spikes`() {
         val smoother = SpeedSmoother()
-        // Reject poor accuracy (> 35m)
-        assertNull(smoother.addSample(rawSpeedMps = 15.0, accuracyMeters = 48f, nowMs = 1_000L))
+        // Reject poor accuracy (> 65m)
+        assertNull(smoother.addSample(rawSpeedMps = 15.0, accuracyMeters = 80f, nowMs = 1_000L))
 
         // Steady walking ~1.4 m/s (~3.1 mph)
         val s1 = smoother.addSample(1.4, 6f, 2_000L)!!
@@ -20,13 +20,15 @@ class SpeedModeClassifierTest {
         assertTrue(s1 in 1.2..1.6)
         assertTrue(s2 in 1.2..1.6)
 
-        // Sudden bogus GPS spike to 25 m/s (~56 mph) is rejected by accel/median filter
-        val afterSpike = smoother.addSample(25.0, 8f, 5_000L)!!
+        // Move up to ~2.0 m/s so spike rejection is active, then inject bogus 25 m/s spike
+        smoother.addSample(2.0, 6f, 5_000L)
+        smoother.addSample(2.0, 6f, 6_000L)
+        val afterSpike = smoother.addSample(25.0, 8f, 7_000L)!!
         assertTrue("Expected spike to be damped, got $afterSpike", afterSpike < 3.0)
 
         // Fast zero-snap after two near-zero samples
-        smoother.addSample(0.2, 5f, 7_000L)
-        val stopped = smoother.addSample(0.1, 5f, 9_000L)!!
+        smoother.addSample(0.2, 5f, 9_000L)
+        val stopped = smoother.addSample(0.1, 5f, 11_000L)!!
         assertEquals(0.0, stopped, 0.001)
     }
 

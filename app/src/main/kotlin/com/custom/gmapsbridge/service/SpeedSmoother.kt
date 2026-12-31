@@ -35,8 +35,9 @@ class SpeedSmoother(
         }
 
         // Reject physically implausible instantaneous acceleration spikes (> 12 m/s^2)
+        // Only apply spike rejection once already moving (> 1.5 m/s) so starting from 0 mph never stalls
         val prevEma = emaSpeedMps
-        if (prevEma != null && lastSampleTimeMs > 0L) {
+        if (prevEma != null && prevEma > 1.5 && lastSampleTimeMs > 0L) {
             val dtSec = ((nowMs - lastSampleTimeMs) / 1000.0).coerceAtLeast(0.5)
             val accel = abs(rawSpeedMps - prevEma) / dtSec
             if (accel > MAX_ACCEL_MPS2 && abs(rawSpeedMps - prevEma) > 8.0) {
@@ -75,7 +76,7 @@ class SpeedSmoother(
     }
 
     companion object {
-        const val MAX_ACCEPTABLE_ACCURACY_M = 35f
+        const val MAX_ACCEPTABLE_ACCURACY_M = 65f
         private const val MAX_PLAUSIBLE_MPS = 65.0 // ~145 mph
         private const val MAX_ACCEL_MPS2 = 12.0
     }

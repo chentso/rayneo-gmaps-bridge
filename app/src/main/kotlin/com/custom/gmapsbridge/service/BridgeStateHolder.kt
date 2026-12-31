@@ -21,6 +21,7 @@ data class BridgeRuntimeState(
     val connectedClients: Int = 0,
     val connectedClientVersion: String? = null,
     val connectedClientProtocol: Int? = null,
+    val gpsStatus: String = "Standby",
     val listenerConnected: Boolean = false,
     val latestRaw: RawNotificationInput? = null,
     val latestEvent: NavEvent = NavEvent.Idle(
@@ -152,6 +153,12 @@ object BridgeStateHolder {
             connectedClientVersion = clientVersion,
             connectedClientProtocol = clientProtocol
         )
+    }
+
+    fun updateGpsStatus(status: String) {
+        if (_state.value.gpsStatus != status) {
+            _state.value = _state.value.copy(gpsStatus = status)
+        }
     }
 
     fun setListenerConnected(connected: Boolean) {

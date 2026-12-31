@@ -812,7 +812,7 @@ private fun BridgeDashboardScreen(
                 HorizontalDivider(color = Color(0xFF192620))
                 ChecklistRow(
                     title = "Location & Speed",
-                    subtitle = if (locationGranted) "GPS speedometer & optional OSM limits enabled" else "Enable for live speedometer & speed limits",
+                    subtitle = if (locationGranted) "GPS: ${runtime.gpsStatus}" else "Enable for live speedometer & speed limits",
                     ok = locationGranted,
                     actionLabel = if (locationGranted) "Ready" else "Grant",
                     onAction = onRequestLocationPermission

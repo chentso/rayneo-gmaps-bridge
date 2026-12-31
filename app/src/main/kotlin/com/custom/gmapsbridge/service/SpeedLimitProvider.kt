@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.os.Build
 import android.os.Looper
 import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
@@ -206,44 +207,69 @@ class SpeedLimitProvider(
             PackageManager.PERMISSION_GRANTED
         val hasCoarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) ==
             PackageManager.PERMISSION_GRANTED
-        if (!hasFine && !hasCoarse) return
+        if (!hasFine && !hasCoarse) {
+            BridgeStateHolder.updateGpsStatus("No location permission")
+            return
+        }
 
         val lm = locationManager ?: return
-        running = true
-        runCatching {
+        val subscribed = runCatching {
+            val useFused = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                lm.allProviders.contains(LocationManager.FUSED_PROVIDER)
             val useGps = hasFine && lm.isProviderEnabled(LocationManager.GPS_PROVIDER)
-            if (useGps) {
+
+            var registered = false
+            var activeProviderName = ""
+            if (useFused) {
+                lm.requestLocationUpdates(
+                    LocationManager.FUSED_PROVIDER,
+                    1500L,
+                    0f,
+                    this,
+                    Looper.getMainLooper()
+                )
+                registered = true
+                activeProviderName = "Fused"
+            } else if (useGps) {
                 lm.requestLocationUpdates(
                     LocationManager.GPS_PROVIDER,
-                    2000L,
+                    1500L,
+                    0f,
+                    this,
+                    Looper.getMainLooper()
+                )
+                registered = true
+                activeProviderName = "GPS"
+            } else if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                lm.requestLocationUpdates(
+                    LocationManager.NETWORK_PROVIDER,
+                    2500L,
                     5f,
                     this,
                     Looper.getMainLooper()
                 )
-            }
-            if (lm.allProviders.contains(LocationManager.PASSIVE_PROVIDER)) {
-                lm.requestLocationUpdates(
-                    LocationManager.PASSIVE_PROVIDER,
-                    2500L,
-                    10f,
-                    this,
-                    Looper.getMainLooper()
-                )
-            } else if (!useGps && lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                lm.requestLocationUpdates(
-                    LocationManager.NETWORK_PROVIDER,
-                    3000L,
-                    15f,
-                    this,
-                    Looper.getMainLooper()
-                )
+                registered = true
+                activeProviderName = "Network"
             }
 
-            val recentFix = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-                ?: lm.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER)
-            if (recentFix != null && (System.currentTimeMillis() - recentFix.time) < 60_000L) {
-                onLocationChanged(recentFix)
+            if (registered) {
+                running = true
+                BridgeStateHolder.updateGpsStatus("$activeProviderName listening...")
+                val recentFix = (if (useFused) lm.getLastKnownLocation(LocationManager.FUSED_PROVIDER) else null)
+                    ?: lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                if (recentFix != null && (System.currentTimeMillis() - recentFix.time) < 60_000L) {
+                    onLocationChanged(recentFix)
+                }
+            } else {
+                BridgeStateHolder.updateGpsStatus("Location provider off")
             }
+            registered
+        }.getOrElse { err ->
+            BridgeStateHolder.updateGpsStatus("GPS error: ${err.message ?: "failed"}")
+            false
+        }
+        if (!subscribed) {
+            running = false
         }
     }
 
@@ -258,6 +284,7 @@ class SpeedLimitProvider(
         lastFixLocation = null
         lastFixTimeMs = 0L
         lastCacheCellKey = null
+        BridgeStateHolder.updateGpsStatus("Standby")
     }
 
     fun shutdown() {
@@ -306,6 +333,10 @@ class SpeedLimitProvider(
         lastFixTimeMs = now
 
         val speedChanged = speedInUnit != null && shouldEmitSpeed(speedInUnit, now)
+        val accLabel = if (accuracy != null) "±${accuracy.roundToInt()}m" else ""
+        if (speedInUnit != null) {
+            BridgeStateHolder.updateGpsStatus("$speedInUnit $unit $accLabel".trim())
+        }
         if (speedChanged || unitChanged) {
             if (speedInUnit != null) {
                 lastEmittedSpeed = speedInUnit
@@ -385,8 +416,8 @@ class SpeedLimitProvider(
     private fun estimateSpeedMpsFromPreviousFix(current: Location, nowMs: Long): Float? {
         val prev = lastFixLocation ?: return null
         val dtSec = (nowMs - lastFixTimeMs) / 1000.0
-        if (dtSec < 1.5 || dtSec > 10.0) return null
-        if (current.hasAccuracy() && current.accuracy > 25f) return null
+        if (dtSec < 1.0 || dtSec > 15.0) return null
+        if (current.hasAccuracy() && current.accuracy > 50f) return null
         val meters = prev.distanceTo(current).toDouble()
         val mps = meters / dtSec
         if (mps < 0.0 || mps > 70.0) return null
