@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.location.LocationRequest
 import android.os.Build
 import android.os.Looper
 import android.telephony.TelephonyManager
@@ -220,16 +221,20 @@ class SpeedLimitProvider(
 
             var registered = false
             var activeProviderName = ""
-            if (useFused) {
+            if (useFused && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val request = LocationRequest.Builder(1500L)
+                    .setQuality(LocationRequest.QUALITY_HIGH_ACCURACY)
+                    .setMinUpdateIntervalMillis(1000L)
+                    .setMinUpdateDistanceMeters(0f)
+                    .build()
                 lm.requestLocationUpdates(
                     LocationManager.FUSED_PROVIDER,
-                    1500L,
-                    0f,
-                    this,
-                    Looper.getMainLooper()
+                    request,
+                    context.mainExecutor,
+                    this
                 )
                 registered = true
-                activeProviderName = "Fused"
+                activeProviderName = "Fused High-Acc"
             } else if (useGps) {
                 lm.requestLocationUpdates(
                     LocationManager.GPS_PROVIDER,
